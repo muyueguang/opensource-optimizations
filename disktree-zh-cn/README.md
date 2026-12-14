@@ -58,7 +58,7 @@ DiskTree 把一块磁盘或一个目录画成矩形树图，块的大小代表�
 
 ## 下载与使用
 
-- 便携版：到 [Releases](../../releases) 页下载 `disktree-0.11.0-zh-cn-x86_64-windows.zip`，解压双击 `disktree.exe`，无需安装，不需要管理员权限。仓库里只放源码和文档，不放编译产物。
+- 便携版：到 [Releases](https://github.com/muyueguang/opensource-optimizations/releases) 页下载 `disktree-0.11.0-zh-cn-x86_64-windows.zip`，解压双击 `disktree.exe`，无需安装，不需要管理员权限。仓库里只放源码和文档，不放编译产物。
 - 首次启动扫描当前用户目录；之后回到上次停留的目录。
 - 常用按键与说明见 [`docs/使用说明.txt`](docs/使用说明.txt)，完整变更见 [`docs/发行说明-0.11.0-zh-cn.5.md`](docs/发行说明-0.11.0-zh-cn.5.md)。
 - 想回到用户目录启动：删掉 exe 旁边的 `last-root.txt`。
