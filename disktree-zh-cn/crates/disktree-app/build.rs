@@ -77,8 +77,8 @@ fn main() {}
 /// spelled as numbers so the script needs no `winver.h` on the include path.
 const VERSION_INFO: &str = r#"
 1 VERSIONINFO
-FILEVERSION     0,11,0,3
-PRODUCTVERSION  0,11,0,3
+FILEVERSION     0,11,0,6
+PRODUCTVERSION  0,11,0,6
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x00040004L
@@ -91,12 +91,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Tobi Lütke"
             VALUE "FileDescription",  "DiskTree 磁盘占用分析（简体中文版）"
-            VALUE "FileVersion",      "0.11.0.5"
+            VALUE "FileVersion",      "0.11.0.6"
             VALUE "InternalName",     "disktree"
             VALUE "LegalCopyright",   "MIT License · Copyright (c) 2026 Tobi Lütke"
             VALUE "OriginalFilename", "disktree.exe"
             VALUE "ProductName",      "DiskTree 简体中文版"
-            VALUE "ProductVersion",   "0.11.0-zh-cn.5"
+            VALUE "ProductVersion",   "0.11.0-zh-cn.6"
         END
     END
     BLOCK "VarFileInfo"

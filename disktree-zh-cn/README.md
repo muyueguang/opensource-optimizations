@@ -6,7 +6,7 @@
 
 - 上游仓库：<https://github.com/tobi/disktree>
 - 上游版本：`v0.11.0`（[发布页](https://github.com/tobi/disktree/releases/tag/v0.11.0)）
-- 本版：`0.11.0-zh-cn.5`
+- 本版：`0.11.0-zh-cn.6`
 - 平台：Windows x86_64（单文件免安装 exe）
 
 ![主界面](docs/截图-主界面.png)
@@ -36,6 +36,12 @@ DiskTree 把一块磁盘或一个目录画成矩形树图，块的大小代表�
 - **小窗口适配**：900×600 下底部快捷键栏与顶部图例自动折行、帮助浮层内部滚动、右侧栏「选中项」字号降一档把高度让给列表。
 - **exe 带版本信息**：属性里能看到产品名、文件版本与版权行，方便区分多个构建。
 
+### 资源管理器右键菜单
+
+`scripts/注册右键菜单.ps1` 在资源管理器里给**文件夹**、**盘符**、**目录空白处**各挂一项「通过 DiskTree 打开」，只写当前用户的 `HKCU\Software\Classes`，不需要管理员权限，也不改系统目录。`scripts/取消右键菜单.ps1` 一键撤销，三项一起清干净。
+
+菜单项带 exe 图标，`MultiSelectModel=Single`（多选时也只开一个窗口）；可用 `-Exe` 指定要挂的 exe，整套文件夹搬走后重跑一次即可。
+
 ## 截图对照
 
 | 上游原版（英文） | 本分支（简体中文） |
@@ -60,7 +66,7 @@ DiskTree 把一块磁盘或一个目录画成矩形树图，块的大小代表�
 
 - 便携版：到 [Releases](https://github.com/muyueguang/opensource-optimizations/releases) 页下载 `disktree-0.11.0-zh-cn-x86_64-windows.zip`，解压双击 `disktree.exe`，无需安装，不需要管理员权限。仓库里只放源码和文档，不放编译产物。
 - 首次启动扫描当前用户目录；之后回到上次停留的目录。
-- 常用按键与说明见 [`docs/使用说明.txt`](docs/使用说明.txt)，完整变更见 [`docs/发行说明-0.11.0-zh-cn.5.md`](docs/发行说明-0.11.0-zh-cn.5.md)。
+- 常用按键与说明见 [`docs/使用说明.txt`](docs/使用说明.txt)，完整变更见 [`docs/发行说明-0.11.0-zh-cn.6.md`](docs/发行说明-0.11.0-zh-cn.6.md)。
 - 想回到用户目录启动：删掉 exe 旁边的 `last-root.txt`。
 
 ## 从源码构建
@@ -92,6 +98,7 @@ cargo xtask lint          # rustfmt --check + clippy -D warnings
 | `crates/disktree-app/src/main.rs` | 默认窗口尺寸、`--remember` 参数、模块注册 |
 | `crates/disktree-app/src/build.rs` | exe 图标与版本资源（产品名、版本、版权） |
 | `crates/disktree-app/src/tests.rs` | 界面断言改为中文，新增滚轮退出与目录记忆测试 |
+| `scripts/注册右键菜单.ps1`、`scripts/取消右键菜单.ps1` | 新增：给文件夹／盘符／空白处挂「通过 DiskTree 打开」，只写 HKCU，可撤销 |
 
 上游原始的英文 `README` 保留为 [`README.upstream.md`](README.upstream.md)，未经修改。
 

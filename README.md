@@ -6,7 +6,7 @@
 
 | 目录 | 软件 | 上游 | 许可证 | 状态 |
 | --- | --- | --- | --- | --- |
-| [`disktree-zh-cn`](disktree-zh-cn) | DiskTree 磁盘占用分析 | [tobi/disktree](https://github.com/tobi/disktree) | MIT | 0.11.0-zh-cn.5 |
+| [`disktree-zh-cn`](disktree-zh-cn) | DiskTree 磁盘占用分析 | [tobi/disktree](https://github.com/tobi/disktree) | MIT | 0.11.0-zh-cn.6 |
 
 ## 约定
 
