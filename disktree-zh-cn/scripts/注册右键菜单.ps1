@@ -13,22 +13,27 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# 脚本所在目录。不能用 $MyInvocation.MyCommand.Path —— 它在函数里是空的（PS 5.1 会直接报
+# "Cannot bind argument to parameter 'Path' because it is null"），这正是「右键运行没反应」的原因。
+$ScriptDir = $PSScriptRoot
+if (-not $ScriptDir) { $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
+
 function Find-Exe {
-    param([string]$Given)
+    param([string]$Given, [string]$Here)
     if ($Given -ne "") {
         if (-not (Test-Path -LiteralPath $Given)) { throw "找不到这个文件：$Given" }
         return (Resolve-Path -LiteralPath $Given).Path
     }
-    $here = Split-Path -Parent $MyInvocation.MyCommand.Path
     # 本脚本所在的几个上层目录里找一个 disktree.exe：交付包里、或程序旁边都行。
-    foreach ($dir in @($here, (Join-Path $here '..'), (Join-Path $here '..\..'), (Join-Path $here '..\..\02-汉化版\中文版-交付包'))) {
+    foreach ($dir in @($Here, (Join-Path $Here '..'), (Join-Path $Here '..\..'), (Join-Path $Here '..\..\02-汉化版\中文版-交付包'))) {
         $candidate = Join-Path $dir 'disktree.exe'
         if (Test-Path -LiteralPath $candidate) { return (Resolve-Path -LiteralPath $candidate).Path }
     }
     throw "没找到 disktree.exe，请用 -Exe 指定它的完整路径。"
 }
 
-$exePath = Find-Exe $Exe
+$exePath = Find-Exe -Given $Exe -Here $ScriptDir
 $label = '通过 DiskTree 打开'
 $base = 'HKCU:\Software\Classes'
 
@@ -56,8 +61,14 @@ foreach ($entry in $entries) {
     Set-Item -Path $commandKey -Value ('"' + $exePath + '" "' + $entry.Arg + '"')
 }
 
+# 让资源管理器立刻重读关联，不必注销或重启 explorer。
+try {
+    Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b);' -ErrorAction SilentlyContinue
+    [Win32.Shell]::SHChangeNotify(0x08000000, 0x1000, [IntPtr]::Zero, [IntPtr]::Zero)
+} catch { }
+
 Write-Host "已写入三处右键菜单：" -ForegroundColor Green
 foreach ($entry in $entries) { Write-Host ("  " + $entry.Key) }
 Write-Host "程序：$exePath"
 Write-Host "菜单文字：$label"
-Write-Host "如果资源管理器没立刻变化，注销一次或重启 explorer 即可。"
+Write-Host "资源管理器已收到刷新通知，直接右键就能看到；若个别窗口没变，按 F5 刷新该窗口即可。"

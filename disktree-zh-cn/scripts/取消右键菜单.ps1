@@ -20,4 +20,10 @@ foreach ($key in $keys) {
     }
 }
 
-Write-Host "撤销完成。" -ForegroundColor Green
+# 让资源管理器立刻重读关联，不必注销或重启 explorer。
+try {
+    Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b);' -ErrorAction SilentlyContinue
+    [Win32.Shell]::SHChangeNotify(0x08000000, 0x1000, [IntPtr]::Zero, [IntPtr]::Zero)
+} catch { }
+
+Write-Host "撤销完成（已通知资源管理器刷新）。" -ForegroundColor Green
