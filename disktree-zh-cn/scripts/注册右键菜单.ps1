@@ -33,18 +33,24 @@ $label = '通过 DiskTree 打开'
 $base = 'HKCU:\Software\Classes'
 
 # %1 = 右键点中的那个文件夹或盘符；%V = 空白处所属的文件夹。
+# MSM：MultiSelectModel。文件夹/盘符写 Single（只对单个目标显示，多选时不出现，避免传参歧义）；
+# 空白处必须留空 —— 空白右键时选中项数量是 0，带 Single 会被资源管理器判定为「不满足条件」而整条隐藏。
 $entries = @(
-    @{ Key = "$base\Directory\shell\DiskTree";          Arg = '%1' },
-    @{ Key = "$base\Drive\shell\DiskTree";              Arg = '%1' },
-    @{ Key = "$base\Directory\Background\shell\DiskTree"; Arg = '%V' }
+    @{ Key = "$base\Directory\shell\DiskTree";            Arg = '%1'; MSM = 'Single' },
+    @{ Key = "$base\Drive\shell\DiskTree";                Arg = '%1'; MSM = 'Single' },
+    @{ Key = "$base\Directory\Background\shell\DiskTree"; Arg = '%V'; MSM = '' }
 )
 
 foreach ($entry in $entries) {
     New-Item -Path $entry.Key -Force | Out-Null
     Set-Item -Path $entry.Key -Value $label
     New-ItemProperty -Path $entry.Key -Name 'Icon' -Value "$exePath,0" -PropertyType String -Force | Out-Null
-    # 只对单个目标显示，多选时不出现，避免传参歧义。
-    New-ItemProperty -Path $entry.Key -Name 'MultiSelectModel' -Value 'Single' -PropertyType String -Force | Out-Null
+    if ($entry.MSM -ne '') {
+        New-ItemProperty -Path $entry.Key -Name 'MultiSelectModel' -Value $entry.MSM -PropertyType String -Force | Out-Null
+    } else {
+        # 清掉旧版脚本可能留下的值
+        Remove-ItemProperty -Path $entry.Key -Name 'MultiSelectModel' -ErrorAction SilentlyContinue
+    }
     $commandKey = Join-Path $entry.Key 'command'
     New-Item -Path $commandKey -Force | Out-Null
     Set-Item -Path $commandKey -Value ('"' + $exePath + '" "' + $entry.Arg + '"')
