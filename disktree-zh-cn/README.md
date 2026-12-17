@@ -6,7 +6,7 @@
 
 - 上游仓库：<https://github.com/tobi/disktree>
 - 上游版本：`v0.11.0`（[发布页](https://github.com/tobi/disktree/releases/tag/v0.11.0)）
-- 本版：`0.11.0-zh-cn.6`
+- 本版：`0.11.0-zh-cn.6`（[已发布](https://github.com/muyueguang/opensource-optimizations/releases/tag/v0.11.0-zh-cn.6)）
 - 平台：Windows x86_64（单文件免安装 exe）
 
 ![主界面](docs/截图-主界面.png)
@@ -87,7 +87,7 @@ cargo build --release -p disktree-app
 自检：
 
 ```bash
-cargo test --release      # 72 + 157 + 3 全绿
+cargo test --release      # 88 + 157 + 3 全绿
 cargo xtask lint          # rustfmt --check + clippy -D warnings
 ```
 
