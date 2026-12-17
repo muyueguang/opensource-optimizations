@@ -38,12 +38,17 @@ $label = '通过 DiskTree 打开'
 $base = 'HKCU:\Software\Classes'
 
 # %1 = 右键点中的那个文件夹或盘符；%V = 空白处所属的文件夹。
+# 盘符项必须写成 %1. —— 资源管理器传给盘符根的路径带尾反斜杠（如 "C:\"），
+# 被引号包住后末尾的 \ 会被当成转义符，程序收到坏路径直接退出（现象：转圈、不弹窗口）。
+# 加一个点变成 "C:\."，指同一个目录但没有尾反斜杠，实测可正常打开。
+# 空白处（%V）同理：在 C 盘根空白处 %V 也是 "C:\"，必须写成 %V.；
+# 普通文件夹后缀那个点由系统忽略，仍指向原目录（2026-12-16 实测：标题显示 C:\dt-demo）。
 # MSM：MultiSelectModel。文件夹/盘符写 Single（只对单个目标显示，多选时不出现，避免传参歧义）；
 # 空白处必须留空 —— 空白右键时选中项数量是 0，带 Single 会被资源管理器判定为「不满足条件」而整条隐藏。
 $entries = @(
-    @{ Key = "$base\Directory\shell\DiskTree";            Arg = '%1'; MSM = 'Single' },
-    @{ Key = "$base\Drive\shell\DiskTree";                Arg = '%1'; MSM = 'Single' },
-    @{ Key = "$base\Directory\Background\shell\DiskTree"; Arg = '%V'; MSM = '' }
+    @{ Key = "$base\Directory\shell\DiskTree";            Arg = '%1';  MSM = 'Single' },
+    @{ Key = "$base\Drive\shell\DiskTree";                Arg = '%1.'; MSM = 'Single' },
+    @{ Key = "$base\Directory\Background\shell\DiskTree"; Arg = '%V.'; MSM = '' }
 )
 
 foreach ($entry in $entries) {
