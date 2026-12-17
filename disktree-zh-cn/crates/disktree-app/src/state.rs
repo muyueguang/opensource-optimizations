@@ -959,6 +959,26 @@ impl Disktree {
         cx.notify();
     }
 
+    /// Rescan the directory on screen, not the whole scanned root: `r` inside
+    /// a folder walks that folder again and the view stays where the reader
+    /// is. At the scanned root this is the plain rescan, so `r` on a drive
+    /// still walks the whole drive.
+    ///
+    /// `shift-r` is the wider one and keeps going through `start_scan`.
+    fn rescan_here(&mut self, cx: &mut Context<'_, Self>) {
+        let here = self.current_path();
+        // Nothing on screen to take a directory from, or already there: the
+        // plain rescan is the same walk and keeps the history as it was.
+        if self.tree.is_none() || here == self.root_path {
+            self.start_scan(cx);
+            return;
+        }
+        // Cleared before the root moves: `start_scan` remembers the departure
+        // as a path into the tree, and that tree is about to be replaced.
+        self.crumbs.clear();
+        self.set_root(here, cx);
+    }
+
     fn poll_scan(epoch: u64, cx: &Context<'_, Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -2803,7 +2823,8 @@ impl Disktree {
             "t" if !control => {
                 self.set_mode((self.mode_index() + 1) % 3, cx);
             }
-            "r" if !control => self.start_scan(cx),
+            "r" if !control && shift => self.start_scan(cx),
+            "r" if !control => self.rescan_here(cx),
             "g" if !control => self.go_to_disk(cx),
             "v" if !control && !shift => self.open_volumes(cx),
             "i" if !control => {

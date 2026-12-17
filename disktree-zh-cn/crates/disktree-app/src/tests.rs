@@ -1635,6 +1635,58 @@ fn escape_cancels_the_first_scan_and_r_starts_it_again(
     assert!(read(&view, cx, |app| app.tree().is_some()));
 }
 
+/// `r` inside a directory walks that directory again, and the view stays on
+/// it: the reader asks about the folder being looked at, not the whole disk.
+#[gpui_kit::test]
+fn r_rescans_the_directory_on_screen(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over(&root, cx);
+    draw(cx);
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.go_to(junk, cx);
+    });
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::current_path), root.join("junk"));
+
+    press(cx, "r");
+    finish_scan(&view, cx);
+    let (scan_root, here) =
+        read(&view, cx, |app| (app.scan_root.clone(), app.current_path()));
+    assert_eq!(
+        scan_root,
+        root.join("junk"),
+        "the walk restarts at the folder on screen"
+    );
+    assert_eq!(here, root.join("junk"), "and the view stays there");
+}
+
+/// `shift-r` is the wide one: the whole scanned root is walked again and the
+/// view goes back up to it, as `r` used to do.
+#[gpui_kit::test]
+fn shift_r_rescans_the_scanned_root(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over(&root, cx);
+    draw(cx);
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.go_to(junk, cx);
+    });
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::current_path), root.join("junk"));
+
+    press(cx, "shift-r");
+    finish_scan(&view, cx);
+    let (scan_root, here) =
+        read(&view, cx, |app| (app.scan_root.clone(), app.current_path()));
+    assert_eq!(scan_root, root, "the scanned root is walked again");
+    assert_eq!(here, root, "and the view goes back up to it");
+}
+
 /// Escape stops a widening scan and keeps the tree it started from.
 #[gpui_kit::test]
 fn escape_cancels_widening_and_keeps_the_tree_on_screen(

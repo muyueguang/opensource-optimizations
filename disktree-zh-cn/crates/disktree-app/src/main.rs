@@ -143,6 +143,11 @@ fn run() -> Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_omarchy::init(cx);
+            // Keys must not take the pointer away: reader marks a tile with
+            // space and keeps the pointer where it is. GPUI hides the cursor
+            // on typing and on key bindings by default, which reads as the
+            // pointer vanishing while the reader is still aiming at a tile.
+            cx.set_cursor_hide_mode(gpui_kit::CursorHideMode::Never);
             app_menu::install(cx);
             let home = std::env::home_dir();
             let native_look = appearance::follows_system(home.as_deref());
