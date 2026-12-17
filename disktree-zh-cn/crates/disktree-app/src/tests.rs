@@ -372,6 +372,48 @@ fn hovering_reports_the_tile_under_the_pointer(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_dialog_keeps_the_pointer_out_of_the_treemap(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    update(&view, cx, |app, _| app.show_help = true);
+    draw(cx);
+
+    let (origin, centre) = update(&view, cx, |app, _| {
+        let biggest = app
+            .layout()
+            .and_then(|tiles| {
+                tiles
+                    .iter()
+                    .max_by(|left, right| {
+                        left.rect.area().total_cmp(&right.rect.area())
+                    })
+                    .map(|tile| tile.crumbs().to_vec())
+            })
+            .expect("a tile to point at");
+        let rect = app.tile_rect(&biggest).expect("a rectangle");
+        let screen = app.view.project(rect);
+        (
+            app.treemap_origin.get(),
+            (screen.x + screen.w / 2.0, screen.y + screen.h / 2.0),
+        )
+    });
+
+    let (x, y) = centre;
+    cx.simulate_mouse_move(
+        Point::new(origin.x + px(x), origin.y + px(y)),
+        None,
+        gpui_kit::Modifiers::default(),
+    );
+    draw(cx);
+
+    let hovered = read(&view, cx, |app| app.hovered.clone());
+    assert_eq!(hovered, None, "the mosaic is behind the help overlay");
+}
+
+#[gpui_kit::test]
 fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
     cx.update(gpui_omarchy::init);
     let temp = fixture();
@@ -1637,6 +1679,8 @@ fn escape_cancels_the_first_scan_and_r_starts_it_again(
 
 /// `r` inside a directory walks that directory again, and the view stays on
 /// it: the reader asks about the folder being looked at, not the whole disk.
+/// The walk lands inside the tree on screen, so the scanned root and its
+/// totals keep the questions they answered before.
 #[gpui_kit::test]
 fn r_rescans_the_directory_on_screen(cx: &mut TestAppContext) {
     cx.update(gpui_omarchy::init);
@@ -1650,17 +1694,53 @@ fn r_rescans_the_directory_on_screen(cx: &mut TestAppContext) {
     });
     draw(cx);
     assert_eq!(read(&view, cx, Disktree::current_path), root.join("junk"));
+    let before = read(&view, cx, |app| app.tree().map(|tree| tree.bytes));
 
+    std::fs::write(root.join("junk/later.txt"), vec![b'x'; 50_000])
+        .expect("write");
     press(cx, "r");
     finish_scan(&view, cx);
-    let (scan_root, here) =
-        read(&view, cx, |app| (app.scan_root.clone(), app.current_path()));
-    assert_eq!(
-        scan_root,
-        root.join("junk"),
-        "the walk restarts at the folder on screen"
+    let (root_path, scan_root, here, names) = read(&view, cx, |app| {
+        (
+            app.root_path.clone(),
+            app.scan_root.clone(),
+            app.current_path(),
+            app.current()
+                .map(|node| {
+                    node.children
+                        .iter()
+                        .map(|child| child.name.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(root_path, root, "the scanned root stays the drive it was");
+    assert_eq!(scan_root, root, "the walk did not re-root on the folder");
+    assert_eq!(here, root.join("junk"), "and the view stays in the folder");
+    assert!(
+        names.iter().any(|name| name == "later.txt"),
+        "the folder was walked again: {names:?}"
     );
-    assert_eq!(here, root.join("junk"), "and the view stays there");
+    let (after, here_bytes) = read(&view, cx, |app| {
+        (
+            app.tree().map(|tree| tree.bytes),
+            app.current().map(|node| node.bytes),
+        )
+    });
+    assert_eq!(
+        after,
+        before.map(|bytes| bytes + 50_000),
+        "the whole tree's total counts the new file"
+    );
+    assert!(
+        here_bytes.unwrap_or(0) < after.unwrap_or(0),
+        "the folder's figure is not the whole tree's"
+    );
+    // The totals line reads the directory on screen, not the scanned root.
+    let (shown_bytes, shown_files, _) = read(&view, cx, Disktree::totals);
+    assert_eq!(shown_bytes, 350_000, "the line follows the folder");
+    assert_eq!(shown_files, 3);
 }
 
 /// `shift-r` is the wide one: the whole scanned root is walked again and the
@@ -1713,31 +1793,113 @@ fn coming_back_reloads_a_directory_that_changed(cx: &mut TestAppContext) {
     };
     update(&view, cx, |app, cx| {
         app.view = zoom;
+        let blob =
+            child_crumbs(app, &child_crumbs(app, &[], "junk"), "blob.bin");
+        app.select(Some(blob), cx);
         app.reload_if_changed(cx);
         assert!(app.scan.is_some(), "the folder is walked again");
     });
     finish_scan(&view, cx);
 
-    let (here, view_now, names) = read(&view, cx, |app| {
-        (
-            app.current_path(),
-            app.view,
-            app.current()
-                .map(|node| {
-                    node.children
-                        .iter()
-                        .map(|child| child.name.to_string())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        )
-    });
+    let (here, view_now, names, root_path, crumbs, bytes, here_bytes, selected) =
+        read(&view, cx, |app| {
+            (
+                app.current_path(),
+                app.view,
+                app.current()
+                    .map(|node| {
+                        node.children
+                            .iter()
+                            .map(|child| child.name.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+                app.root_path.clone(),
+                app.crumbs.len(),
+                app.tree().map_or(0, |tree| tree.bytes),
+                app.current().map_or(0, |node| node.bytes),
+                app.selected
+                    .as_deref()
+                    .and_then(|crumbs| app.path_at(crumbs)),
+            )
+        });
     assert_eq!(here, root.join("junk"), "still in the folder it was in");
     assert!(
         names.iter().any(|name| name == "later.txt"),
         "the new file is in the tree: {names:?}"
     );
     assert_eq!(view_now, zoom, "the zoom the reader set is kept");
+    assert_eq!(
+        root_path, root,
+        "the scanned root is not moved to the folder"
+    );
+    assert_eq!(crumbs, 1, "the folder still has the root above it");
+    assert_eq!(
+        bytes, 651_000,
+        "the root's total counts the new file: {bytes}"
+    );
+    assert!(here_bytes < bytes, "the folder's figure is its own");
+    assert_eq!(
+        selected,
+        Some(root.join("junk/blob.bin")),
+        "the selection the reader had is put back, by path"
+    );
+}
+
+/// The root's own crumb lists the folders beside it when a directory holds it:
+/// they are not in the tree, so the names come from disk, and picking one makes
+/// it the root.
+#[gpui_kit::test]
+fn the_root_crumb_lists_the_folders_beside_it(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let parent = temp.path().to_path_buf();
+    for name in ["alpha", "beta"] {
+        std::fs::create_dir_all(parent.join(name)).expect("mkdir");
+        std::fs::write(parent.join(name).join("x.txt"), b"x").expect("write");
+    }
+    // A file beside them is not a folder to switch to.
+    std::fs::write(parent.join("readme.md"), b"x").expect("write");
+    let root = parent.join("alpha");
+    let (view, cx) = view_over(&root, cx);
+    draw(cx);
+
+    let (parent_seen, entries, current) = update(&view, cx, |app, cx| {
+        app.open_root_menu(cx);
+        let menu = app.root_menu.clone().expect("the menu opened");
+        (
+            menu.parent.clone(),
+            menu.entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect::<Vec<_>>(),
+            menu.current,
+        )
+    });
+    assert_eq!(parent_seen, parent, "the menu lists the holding directory");
+    assert_eq!(entries, vec!["alpha", "beta"], "folders only, by name");
+    assert_eq!(current, 0, "the root itself is the current row");
+
+    update(&view, cx, |app, cx| app.choose_root(1, cx));
+    let (root_now, scanning) =
+        read(&view, cx, |app| (app.root_path.clone(), app.scan.is_some()));
+    assert_eq!(root_now, parent.join("beta"), "the pick is the new root");
+    assert!(scanning, "and it is walked");
+    finish_scan(&view, cx);
+}
+
+/// Without a directory above it there is nothing to list: the root crumb of a
+/// drive gets no ▾, and the menu refuses to open.
+#[test]
+fn a_drive_root_has_no_siblings_to_offer() {
+    use std::path::Path;
+    assert_eq!(crate::state::root_parent_of(Path::new("/")), None);
+    let temp = fixture();
+    assert_eq!(
+        crate::state::root_parent_of(&temp.path().join("junk")),
+        Some(temp.path()),
+        "a folder inside another one does have a parent"
+    );
 }
 
 /// Nothing changed while the window was away: no walk starts, so coming back

@@ -22,7 +22,7 @@ use disktree_core::scan::{Known, ScanHandle, ScanOptions, ScanSnapshot};
 use disktree_core::space::{
     SpaceInfo, device_for, space_info, volume_root_for,
 };
-use disktree_core::tree::{Metric, Node, path_of};
+use disktree_core::tree::{Metric, Node, aggregate, path_of};
 use disktree_core::treemap::{
     LayoutOptions, Rect, Tile, TileKind, hit, layout_filtered,
 };
@@ -58,6 +58,29 @@ pub struct CrumbMenu {
     pub current: usize,
     /// The row the arrow keys are on, as an index into [`Disktree::siblings`].
     pub highlighted: usize,
+}
+
+/// The scanned root's own siblings, listed from the directory that holds it.
+///
+/// They are not in the tree — the scan begins at the root — so the names are
+/// read from disk when the menu opens, and nothing here has a measured size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootMenu {
+    /// The directory whose folders are listed.
+    pub parent: PathBuf,
+    /// Its folders, by name.
+    pub entries: Vec<RootEntry>,
+    /// The entry the scanned root itself is.
+    pub current: usize,
+    /// The row the arrow keys are on.
+    pub highlighted: usize,
+}
+
+/// One row of [`RootMenu`]: a folder beside the scanned root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootEntry {
+    pub name: String,
+    pub path: PathBuf,
 }
 
 /// One row of a sibling menu.
@@ -486,6 +509,14 @@ pub struct Disktree {
     /// When the listing was last compared on activation, so a burst of
     /// activations (the title bar, then a tile) compares once.
     last_refresh_check: Option<Instant>,
+    /// Where a walk that refreshes one directory lands: the crumbs of that
+    /// directory in the tree on screen. The walk's result replaces that
+    /// node instead of becoming a new root, so the scanned root, its totals
+    /// and the crumbs above keep pointing where they did.
+    splice_at: Option<Vec<usize>>,
+    /// The scanned root's siblings, open: the folders beside it in the
+    /// directory that holds it, which the scan never entered.
+    pub root_menu: Option<RootMenu>,
 }
 
 /// What the reader had in hand when the window came back to the front and the
@@ -604,6 +635,8 @@ impl Disktree {
             activation: None,
             refresh_restore: None,
             last_refresh_check: None,
+            splice_at: None,
+            root_menu: None,
         };
         tree.device = device_for(&tree.root_path);
         tree.full_disk_access = tree
@@ -671,6 +704,8 @@ impl Disktree {
             volume_root_for(&root).or_else(|| self.disk_root.take());
         self.file_table = file_table_readable(&root);
         self.root_path = root;
+        // The menu listed the siblings of the root that is being replaced.
+        self.root_menu = None;
         if remember {
             // The folder picked here is the one the next launch should open:
             // written now rather than at exit, which a crash or a kill skips.
@@ -1073,6 +1108,9 @@ impl Disktree {
         // A walk that starts now is what lands next: a restore meant for a
         // walk the reader has replaced would put back the wrong tree's state.
         self.refresh_restore = None;
+        // A widening or a root walk lands as a tree of its own; nothing is
+        // spliced into the tree on screen.
+        self.splice_at = None;
         // A new scan starts at its root; where it was is one `<` away.
         if !self.crumbs.is_empty() {
             self.remember();
@@ -1104,30 +1142,121 @@ impl Disktree {
     ///
     /// `shift-r` is the wider one and keeps going through `start_scan`.
     fn rescan_here(&mut self, cx: &mut Context<'_, Self>) {
-        let here = self.current_path();
-        // Nothing on screen to take a directory from, or already there: the
-        // plain rescan is the same walk and keeps the history as it was.
-        if self.tree.is_none() || here == self.root_path {
-            self.start_scan(cx);
-            return;
-        }
-        // Cleared before the root moves: `start_scan` remembers the departure
-        // as a path into the tree, and that tree is about to be replaced.
-        self.crumbs.clear();
-        self.set_root(here, cx);
+        self.refresh_here(cx);
     }
 
     /// `rescan_here` without the side effects a deliberate rescan has: the
     /// directory does not become the remembered start or a recent root,
     /// because the reader did not choose it — the app noticed it had changed.
     fn reload_here(&mut self, cx: &mut Context<'_, Self>) {
+        self.refresh_here(cx);
+    }
+
+    /// Walk the directory on screen again and put the result back where it
+    /// belongs in the tree on screen: that one node is replaced, and every
+    /// total above it re-derived, so the scanned root, the crumbs above it,
+    /// the sibling lists they offer and the figures on screen stay as they
+    /// were.
+    ///
+    /// The walk itself is the one a scan of that directory alone makes, so the
+    /// work is what it was before; what changes is that its result is spliced
+    /// into the tree instead of becoming a root of its own — which used to
+    /// move the scanned root, redraw the progress figures from the folder, and
+    /// take the `▾` off the crumbs above it.
+    fn refresh_here(&mut self, cx: &mut Context<'_, Self>) {
         let here = self.current_path();
+        // At the scanned root there is nothing above to keep: the plain
+        // rescan is the same walk, and the one a first scan makes too.
         if self.tree.is_none() || here == self.root_path {
             self.start_scan(cx);
             return;
         }
-        self.crumbs.clear();
-        self.set_root_with(here, false, cx);
+        if let Some(scan) = &self.scan {
+            scan.cancel();
+        }
+        self.scan_epoch += 1;
+        let epoch = self.scan_epoch;
+        self.progress = ScanSnapshot::default();
+        self.scan_error = None;
+        // A restore meant for a walk this one replaces would put back the
+        // wrong state; a caller that has one of its own sets it afterwards.
+        self.refresh_restore = None;
+        self.scan_started = Some(Instant::now());
+        self.scan_elapsed = None;
+        self.splice_at = Some(self.crumbs.clone());
+        self.scan = Some(ScanHandle::spawn(here, self.options.clone()));
+        Self::poll_scan(epoch, cx);
+        cx.notify();
+    }
+
+    /// Put a freshly walked directory back where it belongs in the tree on
+    /// screen: that node takes the walk's children and figures, and every
+    /// total above it is re-derived from those leaves — which is what keeps
+    /// the scanned root's totals, the drive's free space and the percentages
+    /// the same questions they were before.
+    fn land_subtree(
+        &mut self,
+        crumbs: &[usize],
+        fresh: Node,
+        cx: &mut Context<'_, Self>,
+    ) {
+        // Taken apart once, so the walk's children move into the tree rather
+        // than being copied node by node.
+        let Node {
+            children,
+            bytes,
+            files,
+            dirs,
+            modified,
+            reclaim,
+            read_error,
+            ..
+        } = fresh;
+        let here = self.current_path();
+        let selected = self.selected_path();
+        let restore = self.refresh_restore.take();
+        // The layout cache holds tiles cut from the tree about to change.
+        self.cache = None;
+        let Some(tree) = self.tree.take() else {
+            return;
+        };
+        // The only reader of the tree: patch it in place instead of copying
+        // a drive's worth of nodes.
+        let mut root = match Arc::try_unwrap(tree) {
+            Ok(root) => root,
+            Err(shared) => Node::clone(&shared),
+        };
+        let Some(node) = node_at_mut(&mut root, crumbs) else {
+            self.tree = Some(Arc::new(root));
+            return;
+        };
+        node.children = children;
+        node.bytes = bytes;
+        node.files = files;
+        node.dirs = dirs;
+        node.modified = modified;
+        node.reclaim = reclaim;
+        node.read_error = read_error;
+        // Re-derived bottom-up, which also re-orders each level by the metric:
+        // the indices above may have moved, so the directory and the selection
+        // are found again by path below.
+        let metric = self.options.metric;
+        aggregate(&mut root, metric);
+        self.marks.refresh(&self.root_path, &root, metric);
+        self.tree = Some(Arc::new(root));
+        self.refresh_insights();
+        self.scanned_at = now_seconds();
+        self.scan_elapsed = self.scan_started.map(|started| started.elapsed());
+        if let Some(crumbs) = self.crumbs_for_path(&here) {
+            self.crumbs = crumbs;
+        }
+        self.selected = selected.and_then(|path| self.crumbs_for_path(&path));
+        if let Some(view) = restore.and_then(|restore| restore.view) {
+            self.view = view;
+        }
+        self.transition = None;
+        self.forget_hover();
+        cx.notify();
     }
 
     /// The window came back to the front: if what the directory on screen
@@ -1147,6 +1276,7 @@ impl Disktree {
             || self.recent_open
             || self.power_menu.is_some()
             || self.crumb_menu.is_some()
+            || self.root_menu.is_some()
             || self.run.is_some()
             || self.scan.is_some()
         {
@@ -1300,6 +1430,15 @@ impl Disktree {
         };
         match outcome {
             Ok(node) => {
+                // A walk that refreshes one directory does not become a tree
+                // of its own: it lands inside the tree on screen.
+                if let Some(crumbs) = self.splice_at.take() {
+                    self.land_subtree(&crumbs, node, cx);
+                    self.scan = None;
+                    self.progress.finished = true;
+                    cx.notify();
+                    return false;
+                }
                 // A widening scan lands on a new root: move the view up to it,
                 // with the directory it came from selected.
                 let came_from = (self.scan_root != self.root_path)
@@ -1502,6 +1641,8 @@ impl Disktree {
             current,
             highlighted,
         });
+        // One menu at a time: the root's own list is the other one.
+        self.root_menu = None;
         cx.notify();
     }
 
@@ -1520,6 +1661,124 @@ impl Disktree {
             self.go_to(crumbs, cx);
         } else {
             self.reveal(crumbs, cx);
+        }
+    }
+
+    /// The directory that holds the scanned root, when one does: a drive's
+    /// own root has no siblings to offer.
+    pub fn root_parent(&self) -> Option<&Path> {
+        root_parent_of(&self.root_path)
+    }
+
+    /// What the directory on screen holds: bytes, files and directories. At
+    /// the scanned root that is the whole walk; a walk still running reports
+    /// what it has so far.
+    pub fn totals(&self) -> (u64, u64, u64) {
+        match self.current() {
+            Some(node) => (node.bytes, node.files, u64::from(node.dirs)),
+            None => {
+                (self.progress.bytes, self.progress.files, self.progress.dirs)
+            }
+        }
+    }
+
+    /// Open the folders beside the scanned root — the ones in the directory
+    /// that holds it. The scan never entered that directory, so the names come
+    /// from `read_dir` as the menu opens and no size is claimed for them.
+    pub fn open_root_menu(&mut self, cx: &mut Context<'_, Self>) {
+        if self.root_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(parent) = self.root_parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let here = self
+            .root_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string());
+        let mut entries: Vec<RootEntry> = fs::read_dir(&parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| {
+                self.options.include_hidden || !is_hidden(&entry.path())
+            })
+            .map(|entry| RootEntry {
+                name: entry.file_name().to_string_lossy().to_string(),
+                path: entry.path(),
+            })
+            .collect();
+        entries.sort_by_key(|entry| entry.name.to_lowercase());
+        let current = here
+            .and_then(|here| {
+                entries.iter().position(|entry| entry.name == here)
+            })
+            .unwrap_or(0);
+        self.root_menu = Some(RootMenu {
+            parent,
+            entries,
+            current,
+            highlighted: current,
+        });
+        cx.notify();
+    }
+
+    /// Move the scanned root to a folder beside it: that folder is what the
+    /// window shows and what a later launch opens.
+    pub fn choose_root(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(menu) = self.root_menu.take() else {
+            return;
+        };
+        let Some(entry) = menu.entries.get(index) else {
+            return;
+        };
+        if entry.path == self.root_path {
+            cx.notify();
+            return;
+        }
+        let path = entry.path.clone();
+        self.set_root(path, cx);
+    }
+
+    /// Keys while the root's sibling menu is open: it owns the arrows, Enter
+    /// and Escape, and any other key closes it before acting.
+    fn on_root_menu_key(
+        &mut self,
+        key: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(menu) = self.root_menu.clone() else {
+            return false;
+        };
+        let last = menu.entries.len().saturating_sub(1);
+        match key {
+            "down" | "j" => {
+                self.set_root_highlight((menu.highlighted + 1).min(last));
+            }
+            "up" | "k" => {
+                self.set_root_highlight(menu.highlighted.saturating_sub(1));
+            }
+            "home" => self.set_root_highlight(0),
+            "end" => self.set_root_highlight(last),
+            "enter" | "space" | "right" | "l" => {
+                self.choose_root(menu.highlighted, cx);
+            }
+            "escape" | "left" | "h" => self.root_menu = None,
+            _ => {
+                self.root_menu = None;
+                cx.notify();
+                return false;
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    const fn set_root_highlight(&mut self, row: usize) {
+        if let Some(menu) = &mut self.root_menu {
+            menu.highlighted = row;
         }
     }
 
@@ -2963,6 +3222,9 @@ impl Disktree {
             return;
         }
 
+        if self.root_menu.is_some() && self.on_root_menu_key(key, cx) {
+            return;
+        }
         if self.crumb_menu.is_some() && self.on_menu_key(key, cx) {
             return;
         }
@@ -3194,6 +3456,17 @@ impl Disktree {
         event: &MouseMoveEvent,
         cx: &mut Context<'_, Self>,
     ) {
+        // A dialog owns the pointer: the mosaic behind it is out of reach, so
+        // nothing is hovered while one is open and the side panel keeps
+        // showing the selection instead of whatever the pointer passes over.
+        if self.recent_open
+            || self.volumes_open
+            || self.confirm_open
+            || self.show_help
+        {
+            self.on_mouse_leave(cx);
+            return;
+        }
         let origin = self.treemap_origin.get();
         let local = Point::new(
             event.position.x - origin.x,
@@ -3584,6 +3857,25 @@ fn discard(tree: Option<Arc<Node>>) {
         // and the tree is freed in place rather than taking the window down.
         let _ = std::thread::Builder::new().spawn(move || drop(tree));
     }
+}
+
+/// The node `crumbs` point at, as somewhere to write.
+fn node_at_mut<'a>(
+    root: &'a mut Node,
+    crumbs: &[usize],
+) -> Option<&'a mut Node> {
+    let mut node = root;
+    for &index in crumbs {
+        node = node.children.get_mut(index)?;
+    }
+    Some(node)
+}
+
+/// The directory that holds `root`, when one does: a drive's own root has no
+/// parent, and neither has a bare relative name.
+pub fn root_parent_of(root: &Path) -> Option<&Path> {
+    let parent = root.parent()?;
+    (!parent.as_os_str().is_empty() && parent != root).then_some(parent)
 }
 
 /// Smallest tile, in rem, that gets a label: below this a name cannot be read.

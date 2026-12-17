@@ -240,6 +240,11 @@ fn recent_dialog(
     {
         let highlighted = index == app.recent_highlight;
         let from_last_run = app.recent_is_last(index);
+        // The full path is what the row cannot show once it is folded, so it
+        // goes on the hover tooltip: the row stays one line, the whole path is
+        // still one hover away.
+        let full = root.display().to_string();
+        let tip = full.clone();
         rows = rows.child(
             div()
                 .id(ElementId::Name(format!("recent-{index}").into()))
@@ -256,7 +261,19 @@ fn recent_dialog(
                 })
                 .when(highlighted, |row| row.bg(theme.accent.opacity(0.18)))
                 .hover(|row| row.bg(theme.accent.opacity(0.1)))
-                .child(div().flex_1().child(root.display().to_string()))
+                .child(with_tooltip(
+                    div()
+                        .id(ElementId::Name(
+                            format!("recent-path-{index}").into(),
+                        ))
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(shortened_path_columns(&full, RECENT_COLUMNS)),
+                    tip,
+                ))
                 .when(from_last_run, |row| {
                     row.child(
                         div()
@@ -619,7 +636,7 @@ fn trail(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
                 .into_any_element()
             }
             Crumb::Tree(path) => {
-                tree_crumb(app, theme, id, label, path, index == last, cx)
+                tree_crumb(app, theme, &id, label, path, index == last, cx)
             }
         };
         row = row.child(crumb);
@@ -676,7 +693,7 @@ fn separator_glyph(theme: &Theme) -> Div {
 fn tree_crumb(
     app: &Disktree,
     theme: &Theme,
-    id: ElementId,
+    id: &ElementId,
     label: String,
     path: Vec<usize>,
     current: bool,
@@ -684,11 +701,7 @@ fn tree_crumb(
 ) -> gpui_kit::AnyElement {
     let Some((&index, parent)) = path.split_last() else {
         // The scanned root: no siblings in the tree to offer.
-        return widgets::crumb(id, label, current, cx)
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.go_to(Vec::new(), cx)),
-            )
-            .into_any_element();
+        return root_crumb(app, theme, id, label, current, cx);
     };
     let parent = parent.to_vec();
     let open = app
@@ -751,6 +764,159 @@ fn tree_crumb(
             )
         })
         .into_any_element()
+}
+
+/// The scanned root's crumb. The scan begins here, so the tree holds none of
+/// its siblings; when a directory does hold it, its ▾ lists the folders beside
+/// it, read from disk as the menu opens.
+fn root_crumb(
+    app: &Disktree,
+    theme: &Theme,
+    id: &ElementId,
+    label: String,
+    current: bool,
+    cx: &Context<'_, Disktree>,
+) -> gpui_kit::AnyElement {
+    let open = app.root_menu.is_some();
+    let mut chip = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .when(current || open, |this| this.bg(theme.hover_fill()))
+        .child(widgets::crumb(id.clone(), label, current, cx).on_click(
+            cx.listener(|this, _, _, cx| this.go_to(Vec::new(), cx)),
+        ));
+    if app.root_parent().is_some() {
+        chip = chip.child(
+            div()
+                .id(ElementId::Name(format!("{id}-menu").into()))
+                .debug_selector({
+                    let name = format!("{id}-menu");
+                    move || name
+                })
+                .px(space::XS)
+                .py(space::XXS)
+                .text_size(text::CAPTION)
+                .text_color(theme.secondary)
+                .hover(|style| {
+                    style.bg(theme.hover_fill()).text_color(theme.bright)
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.open_root_menu(cx)))
+                .child("▾"),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .child(chip)
+        .when(open, |this| {
+            this.child(
+                deferred(
+                    anchored()
+                        .snap_to_window_with_margin(px(8.))
+                        .offset(gpui_kit::point(px(0.), px(4.)))
+                        .child(root_sibling_menu(app, theme, cx)),
+                )
+                .with_priority(2),
+            )
+        })
+        .into_any_element()
+}
+
+/// The folders beside the scanned root, by name. The scan never measured
+/// them, so no size is shown; picking one makes it the root.
+fn root_sibling_menu(
+    app: &Disktree,
+    theme: &Theme,
+    cx: &Context<'_, Disktree>,
+) -> impl IntoElement {
+    let menu = app.root_menu.as_ref();
+    let entries = menu.map_or(&[][..], |menu| menu.entries.as_slice());
+    let current = menu.map_or(0, |menu| menu.current);
+    let highlighted = menu.map_or(0, |menu| menu.highlighted);
+    let parent_name = app
+        .root_parent()
+        .and_then(std::path::Path::file_name)
+        .map_or_else(String::new, |name| name.to_string_lossy().to_string());
+    let mut panel = div()
+        .id("root-sibling-menu")
+        .debug_selector(|| "root-sibling-menu".into())
+        .occlude()
+        .flex()
+        .flex_col()
+        .w(size::SIBLING_MENU)
+        .max_h(size::SIBLING_MENU_HEIGHT)
+        .overflow_y_scroll()
+        .p(space::XS)
+        .bg(theme.surface)
+        .border_1()
+        .border_color(theme.control_border())
+        .shadow_lg()
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.root_menu = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .px(space::SM)
+                .py(space::XS)
+                .text_size(text::CAPTION)
+                .text_color(theme.secondary.opacity(0.8))
+                .child(format!("「{parent_name}」中的同级目录")),
+        );
+    for (row_index, entry) in entries.iter().enumerate() {
+        let is_current = row_index == current;
+        let is_highlighted = row_index == highlighted;
+        let name = entry.name.clone();
+        panel = panel.child(
+            div()
+                .id(ElementId::Name(format!("root-sibling-{row_index}").into()))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(space::MD)
+                .px(space::SM)
+                .py(space::XS)
+                .when(is_highlighted, |this| this.bg(theme.hover_fill()))
+                .hover(|style| style.bg(theme.hover_fill()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.choose_root(row_index, cx);
+                    window.focus(&this.focus, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(text::BODY)
+                        .text_color(theme.bright)
+                        .when(is_current, |this| {
+                            this.font_weight(FontWeight::BOLD)
+                        })
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(text::CAPTION)
+                        .text_color(theme.secondary.opacity(0.7))
+                        .child("未扫描"),
+                ),
+        );
+    }
+    if entries.is_empty() {
+        panel = panel.child(
+            div()
+                .px(space::SM)
+                .py(space::XS)
+                .text_size(text::BODY)
+                .text_color(theme.secondary)
+                .child("这一层没有别的文件夹"),
+        );
+    }
+    panel
 }
 
 /// The siblings of a crumb, largest first, with a share bar in each one's
@@ -1325,14 +1491,16 @@ fn trail_and_legend(
     row.child(legend(app, theme, cx))
 }
 
-/// What the whole scan found, as one quiet line; unreadable paths are
-/// flagged in the warning colour when there are any.
+/// What the directory on screen holds, as one quiet line: which directory it
+/// is, then the totals the treemap below is drawn from. At the scanned root
+/// those totals are the whole scan.
 fn scan_totals(app: &Disktree, theme: &Theme) -> Div {
-    let tree = app.tree();
-    let bytes = tree.map_or(app.progress.bytes, |node| node.bytes);
-    let files = tree.map_or(app.progress.files, |node| node.files);
-    let dirs = tree.map_or(app.progress.dirs, |node| u64::from(node.dirs));
+    let (bytes, files, dirs) = app.totals();
     let errors = app.progress.errors;
+    let here = shortened_path(&crate::marks::display_path(
+        &app.current_path(),
+        app.home.as_deref(),
+    ));
     div()
         .flex()
         .flex_row()
@@ -1341,18 +1509,127 @@ fn scan_totals(app: &Disktree, theme: &Theme) -> Div {
         .flex_shrink_0()
         .text_size(text::CAPTION)
         .text_color(theme.secondary)
+        .child(
+            div()
+                .max_w(px(420.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(theme.secondary.opacity(0.8))
+                .child(format!("{here} \u{00b7}")),
+        )
         .child(div().text_color(theme.foreground).child(human_bytes(bytes)))
         .child(format!(
             "· {} 个文件 · {} 个目录",
             widgets::human_count(files),
             widgets::human_count(dirs)
         ))
-        .when(errors > 0, |this| {
+        // Unreadable paths are a property of the walk, not of the directory
+        // being looked at: said once, at the root.
+        .when(errors > 0 && app.crumbs.is_empty(), |this| {
             this.child(div().text_color(theme.warning).child(format!(
                 "· {} 项不可读取",
                 widgets::human_count(errors)
             )))
         })
+}
+
+/// Characters a path on the totals line shows before it is shortened, and how
+/// many it keeps at each end: enough for a folder or two, and the end that
+/// says which one it is.
+const PATH_CHARS: usize = 42;
+const PATH_HEAD: usize = 26;
+const PATH_TAIL: usize = 14;
+
+/// The same for a path in the recent-roots dialog: that card is narrower than
+/// the totals line and the row has to share it with the「上次关闭时」caption,
+/// so it folds sooner. Counted in display columns rather than characters so
+/// the fold lands in the middle of the line even when the names are Chinese.
+const RECENT_COLUMNS: usize = 38;
+
+/// `path`, shortened in the middle to fit the totals line.
+fn shortened_path(path: &str) -> String {
+    shortened_path_to(path, PATH_CHARS, PATH_HEAD, PATH_TAIL)
+}
+
+/// `path` folded in the middle to `chars` characters, keeping `head` at the
+/// front and `tail` at the end: the middle is what a narrow line can spare,
+/// and the two ends are what says which directory this is.
+fn shortened_path_to(
+    path: &str,
+    chars: usize,
+    head: usize,
+    tail: usize,
+) -> String {
+    let count = path.chars().count();
+    if count <= chars {
+        return path.to_string();
+    }
+    let front: String = path.chars().take(head).collect();
+    let back: String = path.chars().skip(count.saturating_sub(tail)).collect();
+    format!("{front}…{back}")
+}
+
+/// How many columns a glyph takes on a line: wide glyphs (CJK, fullwidth
+/// forms, the emoji planes) take two, everything else one.
+const fn glyph_columns(ch: char) -> usize {
+    match ch as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// `path` measured the way a line sees it: glyphs, not characters.
+fn path_columns(path: &str) -> usize {
+    path.chars().map(glyph_columns).sum()
+}
+
+/// `path` folded to `columns` display columns, keeping half of the room at
+/// each end: the ellipsis sits in the middle of the line, so the eye reads
+/// both ends instead of only the tail.
+fn shortened_path_columns(path: &str, columns: usize) -> String {
+    if path_columns(path) <= columns {
+        return path.to_string();
+    }
+    let budget = columns.saturating_sub(1);
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let mut front = String::new();
+    let mut used = 0;
+    for ch in path.chars() {
+        let wide = glyph_columns(ch);
+        if used + wide > head_budget {
+            break;
+        }
+        front.push(ch);
+        used += wide;
+    }
+    let mut back_glyphs = Vec::new();
+    let mut used_back = 0;
+    for ch in path.chars().rev() {
+        let wide = glyph_columns(ch);
+        if used_back + wide > tail_budget {
+            break;
+        }
+        back_glyphs.push(ch);
+        used_back += wide;
+    }
+    back_glyphs.reverse();
+    let back: String = back_glyphs.into_iter().collect();
+    format!("{front}…{back}")
 }
 
 /// The key to the colours: the categories, or the age ramp in age mode.
@@ -3426,6 +3703,13 @@ pub fn cursor_tooltip(
     let gap = space::MD.0 * rem;
     let edge = space::XS.0 * rem;
 
+    // A dialog is in front of the mosaic: the card describes a tile the user
+    // can no longer reach, and it would cover the dialog it floats above.
+    if app.recent_open || app.volumes_open || app.confirm_open || app.show_help
+    {
+        return None;
+    }
+
     let pointer = app.pointer?;
     let content = hover_tooltip(app, cx)?;
     let origin = app.treemap_origin.get();
@@ -3841,4 +4125,54 @@ fn help_overlay(
                         )),
                 ),
         )
+}
+
+#[cfg(test)]
+mod shorten_tests {
+    use super::{path_columns, shortened_path_columns, shortened_path_to};
+
+    #[test]
+    fn a_short_path_is_left_whole() {
+        let path = r"C:\dt\demo";
+        assert_eq!(shortened_path_to(path, 38, 22, 14), path);
+        assert_eq!(shortened_path_columns(path, 38), path);
+    }
+
+    #[test]
+    fn a_long_path_keeps_both_ends_around_an_ellipsis() {
+        let path =
+            r"C:\Users\someone\Documents\project\disktree\05-GitHub-仓库";
+        let shown = shortened_path_to(path, 20, 8, 6);
+        assert_eq!(shown.chars().count(), 15);
+        assert!(shown.starts_with(r"C:\Users"));
+        assert!(shown.ends_with("Hub-仓库"));
+        assert!(shown.contains('\u{2026}'));
+    }
+
+    #[test]
+    fn the_fold_sits_in_the_middle_of_the_line() {
+        let path =
+            r"C:\Users\someone\Documents\project\disktree\05-GitHub-仓库";
+        let shown = shortened_path_columns(path, 38);
+        let (front, back) = shown.split_once('\u{2026}').expect("folded");
+        let front = path_columns(front);
+        let back = path_columns(back);
+        assert!(front + back < 38, "{shown} is wider than the budget");
+        assert!(
+            front.abs_diff(back) <= 2,
+            "{shown}: {front} columns before the fold, {back} after",
+        );
+    }
+
+    #[test]
+    fn a_chinese_path_folds_on_columns_not_characters() {
+        let path = r"C:\dt\新建文件夹\新建文件夹\新建文件夹\新建文件夹";
+        let shown = shortened_path_columns(path, 38);
+        assert!(
+            path_columns(&shown) <= 38,
+            "{shown} is wider than the budget"
+        );
+        let (front, back) = shown.split_once('\u{2026}').expect("folded");
+        assert!(path_columns(front).abs_diff(path_columns(back)) <= 3);
+    }
 }
