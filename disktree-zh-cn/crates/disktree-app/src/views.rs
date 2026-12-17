@@ -2250,7 +2250,7 @@ fn scrollbar(
 /// crowding the numbers.
 fn key_bar(app: &Disktree, theme: &Theme, cx: &App) -> Div {
     // Most useful first, so a narrow window wraps the least useful.
-    let hints: [(&str, &str); 11] = [
+    let hints: [(&str, &str); 12] = [
         ("space", "标记"),
         ("enter", "进入"),
         ("\u{232b}", "上一级"),
@@ -2261,7 +2261,8 @@ fn key_bar(app: &Disktree, theme: &Theme, cx: &App) -> Div {
         ("t", "模式"),
         ("0", "重置"),
         ("v", "磁盘"),
-        ("r", "重扫"),
+        ("r", "重扫当前"),
+        ("shift+r", "整盘重扫"),
     ];
     let mut lane = div()
         .flex()
@@ -3565,7 +3566,8 @@ fn help_overlay(
         ("/", "按名称过滤：仅匹配项保留颜色；enter 只显示它们"),
         ("c", "复查已标记清单"),
         ("t", "大小、文件数或时间：面积与颜色代表什么"),
-        ("r", "重扫当前目录（shift+r 从扫描根重扫）"),
+        ("r", "重扫当前目录"),
+        ("shift+r", "从扫描根重扫（整盘）"),
         ("esc", "停止进行中的扫描"),
         ("v", "扫描另一个卷"),
         (MODIFIER_OPEN, "选择另一个要扫描的目录"),
