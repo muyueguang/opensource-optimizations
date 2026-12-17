@@ -20,7 +20,7 @@ const RECENT: &str = "recent-roots.txt";
 
 /// How many roots the list keeps: a day's work or so, short enough that the
 /// picker needs no scrolling.
-const RECENT_MAX: usize = 10;
+pub const RECENT_MAX: usize = 10;
 
 /// Where the memory lives.
 pub fn path() -> Option<PathBuf> {

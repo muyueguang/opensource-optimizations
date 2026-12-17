@@ -229,17 +229,23 @@ fn recent_dialog(
         .flex()
         .flex_col()
         .gap(space::XS);
-    if app.recent.is_empty() {
+    if app.recent_last.is_none() && app.recent.is_empty() {
         rows = rows.child(dialog_description(
-            "还没有记录：扫描过的根目录会出现在这里。",
+            "还没有记录：打开过的目录会出现在这里。",
             cx,
         ));
     }
-    for (index, root) in app.recent.iter().enumerate() {
+    for (index, root) in
+        app.recent_last.iter().chain(app.recent.iter()).enumerate()
+    {
         let highlighted = index == app.recent_highlight;
+        let from_last_run = app.recent_is_last(index);
         rows = rows.child(
             div()
                 .id(ElementId::Name(format!("recent-{index}").into()))
+                .flex()
+                .items_center()
+                .gap(space::SM)
                 .px(space::MD)
                 .py(space::SM)
                 .text_size(text::BODY)
@@ -250,7 +256,15 @@ fn recent_dialog(
                 })
                 .when(highlighted, |row| row.bg(theme.accent.opacity(0.18)))
                 .hover(|row| row.bg(theme.accent.opacity(0.1)))
-                .child(root.display().to_string())
+                .child(div().flex_1().child(root.display().to_string()))
+                .when(from_last_run, |row| {
+                    row.child(
+                        div()
+                            .text_size(text::CAPTION)
+                            .text_color(theme.foreground.opacity(0.55))
+                            .child("上次关闭时"),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.recent_highlight = index;
                     this.choose_recent(cx);
@@ -259,9 +273,9 @@ fn recent_dialog(
         );
     }
     let popup = dialog_popup(cx)
-        .child(dialog_title("最近根目录", cx))
+        .child(dialog_title("最近打开的目录", cx))
         .child(dialog_description(
-            "上下键移动，Enter 重新扫描，Escape 留在此处。",
+            "上下键移动，Enter 重新扫描，Escape 留在此处；标着“上次关闭时”的一行是上次退出时停留的目录。",
             cx,
         ))
         .child(rows);
@@ -618,7 +632,7 @@ fn trail(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.open_recent(cx);
             })),
-        "最近打开的根目录",
+        "最近打开的目录（含上次关闭时的那一层）",
     );
     row = row.child(separator_glyph(theme)).child(recent);
     row
@@ -3664,7 +3678,7 @@ fn help_overlay(
         ("shift+r", "从扫描根重扫（整盘）"),
         ("esc", "停止进行中的扫描"),
         ("v", "扫描另一个卷"),
-        ("shift+v", "最近扫描过的根目录；面包屑末尾的 … 同样可点"),
+        ("shift+v", "最近打开的目录（含上次关闭时停留的那层）"),
         (MODIFIER_OPEN, "选择另一个要扫描的目录"),
         ("g", "整个磁盘；点击上方任一层级可扩大扫描范围"),
         ("d", "磁盘占用或表观大小"),

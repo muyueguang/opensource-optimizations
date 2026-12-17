@@ -456,6 +456,13 @@ pub struct Disktree {
     /// shows up without a restart.
     pub recent_open: bool,
     pub recent: Vec<PathBuf>,
+    /// The directory the last run stopped in, read before this run rewrote
+    /// the hint it is stored in. Fixed for the life of the window, so it still
+    /// names where the last run ended after this one has wandered elsewhere.
+    pub last_session: Option<PathBuf>,
+    /// The last-run row as the open picker shows it: dropped when it is the
+    /// root already on screen, because there is nothing to go back to then.
+    pub recent_last: Option<PathBuf>,
     pub recent_highlight: usize,
     /// The side panel's width, in rem; dragged from its left edge.
     pub panel_rems: f32,
@@ -584,6 +591,8 @@ impl Disktree {
             volume_highlight: 0,
             recent_open: false,
             recent: Vec::new(),
+            last_session: None,
+            recent_last: None,
             recent_highlight: 0,
             panel_rems: PANEL_REMS,
             panel_scroll: ScrollHandle::new(),
@@ -766,17 +775,39 @@ impl Disktree {
     /// click away. The root on screen is left out — it is where you already
     /// are, not somewhere to go.
     pub fn open_recent(&mut self, cx: &mut Context<'_, Self>) {
-        self.recent = crate::location::load_recent();
-        self.recent.retain(|root| root != &self.root_path);
+        let (last, roots) = recent_rows(
+            self.last_session.clone(),
+            crate::location::load_recent(),
+            &self.root_path,
+        );
+        self.recent_last = last;
+        self.recent = roots;
         self.recent_highlight = 0;
         self.recent_open = true;
         self.focus_request = Some(FocusTarget::Dialog);
         cx.notify();
     }
 
+    /// The row `index` of the open picker names: the directory the last run
+    /// stopped in first, then the roots scanned.
+    fn recent_at(&self, index: usize) -> Option<&PathBuf> {
+        match (self.recent_last.as_ref(), index) {
+            (Some(last), 0) => Some(last),
+            (Some(_), offset) => self.recent.get(offset - 1),
+            (None, offset) => self.recent.get(offset),
+        }
+    }
+
+    /// The rows the picker offers, and whether the first one is the directory
+    /// the last run stopped in.
+    pub const fn recent_is_last(&self, index: usize) -> bool {
+        index == 0 && self.recent_last.is_some()
+    }
+
     /// Close the picker and return the keyboard to the treemap.
     pub fn close_recent(&mut self, cx: &mut Context<'_, Self>) {
         self.recent_open = false;
+        self.recent_last = None;
         self.focus_request = Some(FocusTarget::Root);
         cx.notify();
     }
@@ -785,13 +816,14 @@ impl Disktree {
     /// nothing to pick.
     pub fn choose_recent(&mut self, cx: &mut Context<'_, Self>) {
         self.focus_request = Some(FocusTarget::Root);
-        let Some(root) = self.recent.get(self.recent_highlight).cloned() else {
+        let Some(root) = self.recent_at(self.recent_highlight).cloned() else {
             self.recent_open = false;
             cx.notify();
             return;
         };
         self.recent_open = false;
         self.recent.clear();
+        self.recent_last = None;
         self.set_root(root, cx);
     }
 
@@ -801,10 +833,10 @@ impl Disktree {
         step: i32,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.recent.is_empty() {
+        let len = self.recent.len() + usize::from(self.recent_last.is_some());
+        if len == 0 {
             return;
         }
-        let len = self.recent.len();
         let at = self.recent_highlight;
         let next = match step.signum() {
             1 => (at + 1) % len,
@@ -3569,6 +3601,30 @@ pub enum Filtered {
     Out,
 }
 
+/// The rows the recent picker offers: the directory the last run stopped in
+/// first, then the roots scanned. The root already on screen is dropped, the
+/// same path is never listed twice, a directory that is gone is not offered,
+/// and the last-run row counts against the same ten.
+pub fn recent_rows(
+    last: Option<PathBuf>,
+    scanned: Vec<PathBuf>,
+    here: &Path,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let last = last.filter(|path| path.is_dir() && path != here);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in scanned {
+        if root.as_path() == here || last.as_ref() == Some(&root) {
+            continue;
+        }
+        if roots.contains(&root) {
+            continue;
+        }
+        roots.push(root);
+    }
+    roots.truncate(crate::location::RECENT_MAX - usize::from(last.is_some()));
+    (last, roots)
+}
+
 /// Where keyboard focus should go once a window is available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusTarget {
@@ -3626,6 +3682,50 @@ mod tests {
             origin_x: 100.0,
             origin_y: 50.0,
         }
+    }
+
+    #[test]
+    fn recent_rows_lead_with_the_last_run_and_never_repeat() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let here = temp.path().join("here");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        for dir in [&here, &a, &b] {
+            std::fs::create_dir(dir).expect("mkdir");
+        }
+        let (last, roots) = recent_rows(
+            Some(b.clone()),
+            vec![b.clone(), here.clone(), a.clone(), a.clone()],
+            &here,
+        );
+        assert_eq!(last, Some(b));
+        assert_eq!(
+            roots,
+            vec![a],
+            "the last-run row is not repeated, the root on screen is dropped, \
+             a directory listed twice shows once"
+        );
+    }
+
+    #[test]
+    fn recent_rows_keep_ten_rows_and_drop_gone_directories() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let here = temp.path().join("here");
+        std::fs::create_dir(&here).expect("mkdir");
+        let mut scanned: Vec<PathBuf> = Vec::new();
+        for n in 0..12 {
+            let dir = temp.path().join(format!("r{n}"));
+            std::fs::create_dir(&dir).expect("mkdir");
+            scanned.push(dir);
+        }
+        let (last, roots) =
+            recent_rows(Some(scanned[0].clone()), scanned.clone(), &here);
+        assert_eq!(last, Some(scanned[0].clone()));
+        assert_eq!(roots.len(), 9, "ten rows, the last-run one included");
+        assert_eq!(roots[0], scanned[1]);
+        let (gone, _) =
+            recent_rows(Some(temp.path().join("gone")), Vec::new(), &here);
+        assert_eq!(gone, None, "a directory that is gone is not offered");
     }
 
     #[test]

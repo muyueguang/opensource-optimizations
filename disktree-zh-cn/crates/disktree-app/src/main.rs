@@ -106,6 +106,10 @@ fn run() -> Result<()> {
             power::PowerEfficiency::default()
         });
     let args = parse_args_with_power(std::env::args_os().skip(1), saved)?;
+    // Read before the hint below is rewritten: the picker's "last run stopped
+    // here" row is what was on disk when this run started, not the root this
+    // run opens.
+    let stopped_at = location::load();
     // Before the window exists, so the next launch starts where this one
     // does even if it is killed from the task manager.
     if args.remember {
@@ -201,6 +205,7 @@ fn run() -> Result<()> {
                                 cx,
                             );
                             app.power_choice = args.power;
+                            app.last_session.clone_from(&stopped_at);
                             app
                         })
                     },
