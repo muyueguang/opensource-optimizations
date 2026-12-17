@@ -450,6 +450,12 @@ pub struct Disktree {
     volume_epoch: u64,
     pub volumes: Vec<disktree_core::space::Volume>,
     pub volume_highlight: usize,
+    /// The recent-roots picker: open, what it listed, and which row the keys
+    /// are on. Read from disk when it opens, so a scan run in another window
+    /// shows up without a restart.
+    pub recent_open: bool,
+    pub recent: Vec<PathBuf>,
+    pub recent_highlight: usize,
     /// The side panel's width, in rem; dragged from its left edge.
     pub panel_rems: f32,
     /// Where the side panel's lists are scrolled to, so the scrollbar beside
@@ -556,6 +562,9 @@ impl Disktree {
             volume_epoch: 0,
             volumes: Vec::new(),
             volume_highlight: 0,
+            recent_open: false,
+            recent: Vec::new(),
+            recent_highlight: 0,
             panel_rems: PANEL_REMS,
             panel_scroll: ScrollHandle::new(),
             help_scroll: ScrollHandle::new(),
@@ -620,6 +629,8 @@ impl Disktree {
         // The folder picked here is the one the next launch should open:
         // written now rather than at exit, which a crash or a kill skips.
         crate::location::save(&self.root_path);
+        // And it joins the roots the picker offers, at the top.
+        crate::location::remember_recent(&self.root_path);
         self.screen = Screen::Explore;
         self.start_scan(cx);
     }
@@ -649,6 +660,7 @@ impl Disktree {
         self.scan_root.clone_from(&above);
         // Widening leaves this directory on screen once the wider tree lands.
         crate::location::save(&above);
+        crate::location::remember_recent(&above);
         self.remember();
         let known = Known {
             path: self.root_path.clone(),
@@ -709,6 +721,59 @@ impl Disktree {
     pub fn close_volumes(&mut self, cx: &mut Context<'_, Self>) {
         self.volumes_open = false;
         self.focus_request = Some(FocusTarget::Root);
+        cx.notify();
+    }
+
+    /// The recent-roots picker: the folders this window was scanned from, one
+    /// click away. The root on screen is left out — it is where you already
+    /// are, not somewhere to go.
+    pub fn open_recent(&mut self, cx: &mut Context<'_, Self>) {
+        self.recent = crate::location::load_recent();
+        self.recent.retain(|root| root != &self.root_path);
+        self.recent_highlight = 0;
+        self.recent_open = true;
+        self.focus_request = Some(FocusTarget::Dialog);
+        cx.notify();
+    }
+
+    /// Close the picker and return the keyboard to the treemap.
+    pub fn close_recent(&mut self, cx: &mut Context<'_, Self>) {
+        self.recent_open = false;
+        self.focus_request = Some(FocusTarget::Root);
+        cx.notify();
+    }
+
+    /// Scan the highlighted root from scratch; closes the picker when there is
+    /// nothing to pick.
+    pub fn choose_recent(&mut self, cx: &mut Context<'_, Self>) {
+        self.focus_request = Some(FocusTarget::Root);
+        let Some(root) = self.recent.get(self.recent_highlight).cloned() else {
+            self.recent_open = false;
+            cx.notify();
+            return;
+        };
+        self.recent_open = false;
+        self.recent.clear();
+        self.set_root(root, cx);
+    }
+
+    /// Move the highlight in the open picker, wrapping at the ends.
+    pub fn move_recent_highlight(
+        &mut self,
+        step: i32,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.recent.is_empty() {
+            return;
+        }
+        let len = self.recent.len();
+        let at = self.recent_highlight;
+        let next = match step.signum() {
+            1 => (at + 1) % len,
+            -1 => at.checked_sub(1).unwrap_or(len - 1),
+            _ => at,
+        };
+        self.recent_highlight = next;
         cx.notify();
     }
 
@@ -2636,6 +2701,21 @@ impl Disktree {
 
         // The volume picker owns its keys while open: arrows move, Enter
         // picks, Escape closes, and nothing behind it acts.
+        if self.recent_open {
+            match key {
+                "escape" => self.close_recent(cx),
+                "enter" => self.choose_recent(cx),
+                "up" | "k" if !control => {
+                    self.move_recent_highlight(-1, cx);
+                }
+                "down" | "j" if !control => {
+                    self.move_recent_highlight(1, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.volumes_open {
             match key {
                 "escape" => self.close_volumes(cx),
@@ -2827,6 +2907,7 @@ impl Disktree {
             "r" if !control => self.rescan_here(cx),
             "g" if !control => self.go_to_disk(cx),
             "v" if !control && !shift => self.open_volumes(cx),
+            "v" if !control && shift => self.open_recent(cx),
             "i" if !control => {
                 self.options.include_hidden = !self.options.include_hidden;
                 self.start_scan(cx);

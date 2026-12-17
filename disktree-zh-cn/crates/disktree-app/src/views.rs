@@ -114,6 +114,9 @@ pub fn root(
     if app.volumes_open {
         root = root.child(volumes_dialog(app, cx));
     }
+    if app.recent_open {
+        root = root.child(recent_dialog(app, cx));
+    }
     if app.confirm_open {
         root = root.child(delete_dialog(app, cx));
     }
@@ -204,6 +207,86 @@ fn volumes_dialog(
         .on_cancel(move |_, window, cx| {
             let _ = cancel.update(cx, |this, cx| {
                 this.close_volumes(cx);
+                this.apply_focus(window, cx);
+            });
+            false
+        })
+        .popup(centred)
+}
+
+/// The roots scanned before, newest first: picking one scans it again from
+/// scratch, so going back to yesterday's folder does not mean navigating to
+/// it again.
+fn recent_dialog(
+    app: &Disktree,
+    cx: &mut Context<'_, Disktree>,
+) -> impl IntoElement {
+    let theme = cx.omarchy().clone();
+    let cancel = cx.entity().downgrade();
+    let mut rows = div()
+        .id("recent-rows")
+        .debug_selector(|| "recent-rows".into())
+        .flex()
+        .flex_col()
+        .gap(space::XS);
+    if app.recent.is_empty() {
+        rows = rows.child(dialog_description(
+            "还没有记录：扫描过的根目录会出现在这里。",
+            cx,
+        ));
+    }
+    for (index, root) in app.recent.iter().enumerate() {
+        let highlighted = index == app.recent_highlight;
+        rows = rows.child(
+            div()
+                .id(ElementId::Name(format!("recent-{index}").into()))
+                .px(space::MD)
+                .py(space::SM)
+                .text_size(text::BODY)
+                .text_color(if highlighted {
+                    theme.bright
+                } else {
+                    theme.foreground
+                })
+                .when(highlighted, |row| row.bg(theme.accent.opacity(0.18)))
+                .hover(|row| row.bg(theme.accent.opacity(0.1)))
+                .child(root.display().to_string())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.recent_highlight = index;
+                    this.choose_recent(cx);
+                    window.focus(&this.focus, cx);
+                })),
+        );
+    }
+    let popup = dialog_popup(cx)
+        .child(dialog_title("最近根目录", cx))
+        .child(dialog_description(
+            "上下键移动，Enter 重新扫描，Escape 留在此处。",
+            cx,
+        ))
+        .child(rows);
+    let centred = centred_popup(popup, {
+        let close = cancel.clone();
+        move |_, window, cx| {
+            let _ = close.update(cx, |this, cx| {
+                this.close_recent(cx);
+                this.apply_focus(window, cx);
+            });
+        }
+    });
+    let accept = cx.entity().downgrade();
+    alert_dialog(&app.confirm_focus, cx)
+        .open(true)
+        .on_ok(move |_, window, cx| {
+            let _ = accept.update(cx, |this, cx| {
+                this.choose_recent(cx);
+                this.apply_focus(window, cx);
+            });
+            false
+        })
+        .on_cancel(move |_, window, cx| {
+            let _ = cancel.update(cx, |this, cx| {
+                this.close_recent(cx);
                 this.apply_focus(window, cx);
             });
             false
@@ -527,6 +610,17 @@ fn trail(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
         };
         row = row.child(crumb);
     }
+    // The trail's own menu: the roots scanned before, one click away. A mouse
+    // route matters here — those folders may be on another drive, pages back.
+    let recent = with_tooltip(
+        widgets::crumb(ElementId::Name("crumb-recent".into()), "…", false, cx)
+            .text_color(theme.secondary.opacity(0.7))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_recent(cx);
+            })),
+        "最近打开的根目录",
+    );
+    row = row.child(separator_glyph(theme)).child(recent);
     row
 }
 
@@ -3570,6 +3664,7 @@ fn help_overlay(
         ("shift+r", "从扫描根重扫（整盘）"),
         ("esc", "停止进行中的扫描"),
         ("v", "扫描另一个卷"),
+        ("shift+v", "最近扫描过的根目录；面包屑末尾的 … 同样可点"),
         (MODIFIER_OPEN, "选择另一个要扫描的目录"),
         ("g", "整个磁盘；点击上方任一层级可扩大扫描范围"),
         ("d", "磁盘占用或表观大小"),
