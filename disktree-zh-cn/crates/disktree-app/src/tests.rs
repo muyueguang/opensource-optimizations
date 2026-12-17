@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use gpui_omarchy::Theme;
 
-use crate::state::{Disktree, Screen};
+use crate::state::{Disktree, Screen, View};
 
 /// A small tree on disk: two directories, a nested file, and a hidden one.
 ///
@@ -1685,6 +1685,77 @@ fn shift_r_rescans_the_scanned_root(cx: &mut TestAppContext) {
         read(&view, cx, |app| (app.scan_root.clone(), app.current_path()));
     assert_eq!(scan_root, root, "the scanned root is walked again");
     assert_eq!(here, root, "and the view goes back up to it");
+}
+
+/// Coming back to the window after something wrote into the folder on screen
+/// walks that folder again, and the zoom and selection the reader had stay put.
+#[gpui_kit::test]
+fn coming_back_reloads_a_directory_that_changed(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over(&root, cx);
+    draw(cx);
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.go_to(junk, cx);
+    });
+    draw(cx);
+
+    // Another program writes into the folder while disktree has no focus.
+    std::fs::write(root.join("junk/later.txt"), vec![b'x'; 50_000])
+        .expect("write");
+
+    let zoom = View {
+        scale: 2.0,
+        origin_x: 10.0,
+        origin_y: 20.0,
+    };
+    update(&view, cx, |app, cx| {
+        app.view = zoom;
+        app.reload_if_changed(cx);
+        assert!(app.scan.is_some(), "the folder is walked again");
+    });
+    finish_scan(&view, cx);
+
+    let (here, view_now, names) = read(&view, cx, |app| {
+        (
+            app.current_path(),
+            app.view,
+            app.current()
+                .map(|node| {
+                    node.children
+                        .iter()
+                        .map(|child| child.name.to_string())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(here, root.join("junk"), "still in the folder it was in");
+    assert!(
+        names.iter().any(|name| name == "later.txt"),
+        "the new file is in the tree: {names:?}"
+    );
+    assert_eq!(view_now, zoom, "the zoom the reader set is kept");
+}
+
+/// Nothing changed while the window was away: no walk starts, so coming back
+/// to an untouched window costs one `read_dir` and nothing else.
+#[gpui_kit::test]
+fn coming_back_leaves_an_unchanged_directory_alone(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over(&root, cx);
+    draw(cx);
+
+    let (changed, scanning) = update(&view, cx, |app, cx| {
+        app.reload_if_changed(cx);
+        (app.listing_changed(), app.scan.is_some())
+    });
+    assert!(!changed, "the listing is the one the tree was drawn from");
+    assert!(!scanning, "so nothing is walked");
 }
 
 /// Escape stops a widening scan and keeps the tree it started from.

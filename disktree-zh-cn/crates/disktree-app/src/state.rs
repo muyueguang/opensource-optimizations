@@ -5,6 +5,7 @@
 //! re-scan — live here so they can be reasoned about in one place.
 
 use std::cell::Cell;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use disktree_core::treemap::{
 use gpui_kit::{
     Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, NavigationDirection, Pixels, Point, Render, ScrollDelta,
-    ScrollHandle, ScrollWheelEvent, Size, Window, px, size,
+    ScrollHandle, ScrollWheelEvent, Size, Subscription, Window, px, size,
 };
 use gpui_omarchy::Status;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -470,6 +471,25 @@ pub struct Disktree {
     pub scan_elapsed: Option<Duration>,
     /// Unix seconds when the tree landed: the "now" ages are measured from.
     pub scanned_at: i64,
+    /// Set once the window's activation is watched, in the first frame. Held
+    /// so the callback stays registered: dropping it would stop the watching.
+    activation: Option<Subscription>,
+    /// What an automatic reload puts back once its tree lands.
+    refresh_restore: Option<RefreshRestore>,
+    /// When the listing was last compared on activation, so a burst of
+    /// activations (the title bar, then a tile) compares once.
+    last_refresh_check: Option<Instant>,
+}
+
+/// What the reader had in hand when the window came back to the front and the
+/// directory on screen had changed: where they were, how far they were zoomed
+/// and what was selected. Paths rather than crumbs, because the tree those
+/// crumbs pointed into is about to be replaced; `None` means "leave it".
+#[derive(Clone, Debug, Default)]
+struct RefreshRestore {
+    here: Option<PathBuf>,
+    selected: Option<PathBuf>,
+    view: Option<View>,
 }
 
 impl Disktree {
@@ -572,6 +592,9 @@ impl Disktree {
             scan_root: PathBuf::new(),
             scan_elapsed: None,
             scanned_at: now_seconds(),
+            activation: None,
+            refresh_restore: None,
+            last_refresh_check: None,
         };
         tree.device = device_for(&tree.root_path);
         tree.full_disk_access = tree
@@ -618,6 +641,19 @@ impl Disktree {
     /// Scan a different root from scratch. Marks are kept; a mark outside
     /// the new root is shown as kept back, never removed.
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<'_, Self>) {
+        self.set_root_with(root, true, cx);
+    }
+
+    /// `remember` is off when the app reloads the directory already on screen
+    /// by itself: a folder the reader only passed through is not a root they
+    /// chose, so it must not become the next launch's start or join the
+    /// recent list.
+    fn set_root_with(
+        &mut self,
+        root: PathBuf,
+        remember: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.space = space_info(&root).ok();
         self.device = device_for(&root);
         // "Whole disk" means the disk of what is on screen, which a new root
@@ -626,11 +662,13 @@ impl Disktree {
             volume_root_for(&root).or_else(|| self.disk_root.take());
         self.file_table = file_table_readable(&root);
         self.root_path = root;
-        // The folder picked here is the one the next launch should open:
-        // written now rather than at exit, which a crash or a kill skips.
-        crate::location::save(&self.root_path);
-        // And it joins the roots the picker offers, at the top.
-        crate::location::remember_recent(&self.root_path);
+        if remember {
+            // The folder picked here is the one the next launch should open:
+            // written now rather than at exit, which a crash or a kill skips.
+            crate::location::save(&self.root_path);
+            // And it joins the roots the picker offers, at the top.
+            crate::location::remember_recent(&self.root_path);
+        }
         self.screen = Screen::Explore;
         self.start_scan(cx);
     }
@@ -1000,6 +1038,9 @@ impl Disktree {
         let epoch = self.scan_epoch;
         self.progress = ScanSnapshot::default();
         self.scan_error = None;
+        // A walk that starts now is what lands next: a restore meant for a
+        // walk the reader has replaced would put back the wrong tree's state.
+        self.refresh_restore = None;
         // A new scan starts at its root; where it was is one `<` away.
         if !self.crumbs.is_empty() {
             self.remember();
@@ -1042,6 +1083,151 @@ impl Disktree {
         // as a path into the tree, and that tree is about to be replaced.
         self.crumbs.clear();
         self.set_root(here, cx);
+    }
+
+    /// `rescan_here` without the side effects a deliberate rescan has: the
+    /// directory does not become the remembered start or a recent root,
+    /// because the reader did not choose it — the app noticed it had changed.
+    fn reload_here(&mut self, cx: &mut Context<'_, Self>) {
+        let here = self.current_path();
+        if self.tree.is_none() || here == self.root_path {
+            self.start_scan(cx);
+            return;
+        }
+        self.crumbs.clear();
+        self.set_root_with(here, false, cx);
+    }
+
+    /// The window came back to the front: if what the directory on screen
+    /// holds has changed while it was in the background — a file added,
+    /// renamed or deleted in Explorer, or edited — walk it again, so the view
+    /// catches up without `r`.
+    ///
+    /// Only the directory on screen is compared, one level deep: measuring a
+    /// whole drive to answer "did anything change" is what a backgrounded
+    /// window must not do.
+    pub fn reload_if_changed(&mut self, cx: &mut Context<'_, Self>) {
+        // A dialog, a removal or a walk of its own owns the tree: leaving
+        // those alone keeps the reload from tearing down work in progress.
+        if self.screen != Screen::Explore
+            || self.confirm_open
+            || self.volumes_open
+            || self.recent_open
+            || self.power_menu.is_some()
+            || self.crumb_menu.is_some()
+            || self.run.is_some()
+            || self.scan.is_some()
+        {
+            return;
+        }
+        // The frame that opens the window activates it: one comparison, not
+        // one per activation in a burst.
+        let now = Instant::now();
+        if self.last_refresh_check.is_some_and(|at| {
+            now.duration_since(at) < Duration::from_millis(500)
+        }) {
+            return;
+        }
+        self.last_refresh_check = Some(now);
+        if !self.listing_changed() {
+            return;
+        }
+        // A filter is a question about the tree that is about to be replaced;
+        // answering it again is the reader's call, so the reload waits for `r`.
+        if self.matches.is_some() || self.filter_applied || self.find_open {
+            self.notice =
+                Some(("目录已变化 · 按 r 重扫".to_string(), Status::Warning));
+            cx.notify();
+            return;
+        }
+        let restore = RefreshRestore {
+            here: Some(self.current_path()),
+            selected: self.selected_path(),
+            view: Some(self.view),
+        };
+        // Captured first: the reload starts a walk, and a walk drops any
+        // restore a broken-off one had left behind.
+        self.reload_here(cx);
+        self.refresh_restore = Some(restore);
+    }
+
+    /// Whether the directory on screen differs from the tree that drew it:
+    /// names added, dropped or renamed, or a file whose size or write time
+    /// moved. One `read_dir` of the directory itself, no walking below it.
+    pub(crate) fn listing_changed(&self) -> bool {
+        let Some(node) = self.current() else {
+            return false;
+        };
+        let Ok(read) = fs::read_dir(self.current_path()) else {
+            // Gone or unreadable: the tree cannot be right about it.
+            return true;
+        };
+        let mut seen = 0;
+        for entry in read.flatten() {
+            let name = entry.file_name();
+            let Some(child) = node
+                .children
+                .iter()
+                .find(|child| child.name.as_ref() == name.to_string_lossy())
+            else {
+                return true;
+            };
+            seen += 1;
+            let Ok(meta) = entry.metadata() else {
+                return true;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            // A second name of a hardlink is charged nothing, so its size is
+            // no evidence either way; the write time still is.
+            if child.bytes != 0 && meta.len() != child.bytes {
+                return true;
+            }
+            let written = meta
+                .modified()
+                .ok()
+                .and_then(|time| {
+                    time.duration_since(std::time::UNIX_EPOCH).ok()
+                })
+                .map_or(0, |since| {
+                    i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+                });
+            if child.modified != 0 && written != child.modified {
+                return true;
+            }
+        }
+        seen != node.children.len()
+    }
+
+    /// The selected entry as a path, so it survives a tree that renumbers.
+    fn selected_path(&self) -> Option<PathBuf> {
+        let selected = self.selected.as_ref()?;
+        self.path_at(selected)
+    }
+
+    /// Put back what the reader had in hand once an automatic reload lands:
+    /// the directory they were in, how far they were zoomed, what was
+    /// selected. Anything the new tree no longer holds is simply dropped.
+    fn restore_after_refresh(
+        &mut self,
+        restore: RefreshRestore,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(here) = restore.here
+            && let Some(crumbs) = self.crumbs_for_path(&here)
+        {
+            self.crumbs = crumbs;
+        }
+        self.selected = restore
+            .selected
+            .and_then(|path| self.crumbs_for_path(&path));
+        if let Some(view) = restore.view {
+            self.view = view;
+        }
+        self.transition = None;
+        self.forget_hover();
+        cx.notify();
     }
 
     fn poll_scan(epoch: u64, cx: &Context<'_, Self>) {
@@ -1113,6 +1299,12 @@ impl Disktree {
                 self.keep_selection_valid();
                 self.prune_history();
                 self.select_largest(cx);
+                // An automatic reload puts back the folder, the zoom and the
+                // selection the reader had; a deliberate scan keeps the
+                // largest thing selected, as it always has.
+                if let Some(restore) = self.refresh_restore.take() {
+                    self.restore_after_refresh(restore, cx);
+                }
             }
             Err(error) => self.scan_error = Some(error.to_string()),
         }
@@ -3392,6 +3584,19 @@ impl Render for Disktree {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> impl gpui_kit::IntoElement {
+        // Watch the window coming back to the front, once, from the first
+        // frame: whatever changed in another program then shows up here
+        // without `r`.
+        if self.activation.is_none() {
+            self.activation = Some(cx.observe_window_activation(
+                window,
+                |this, window, cx| {
+                    if window.is_window_active() {
+                        this.reload_if_changed(cx);
+                    }
+                },
+            ));
+        }
         self.rem = window.rem_size().as_f32();
         self.tick_transition(window);
         // The titlebar names the directory on screen, however it got there:
