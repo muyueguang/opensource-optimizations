@@ -279,6 +279,71 @@ fn a_permanent_deletion_asks_in_an_alert_dialog_then_removes(
     );
 }
 
+/// A removal inside a directory leaves the reader in that directory: the
+/// walk that follows covers that one directory, not the whole root.
+#[gpui_kit::test]
+fn a_removal_keeps_the_reader_in_the_directory_they_were_in(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let junk_path = temp.path().join("junk");
+    let deeper_path = junk_path.join("deeper");
+
+    let junk = update(&view, cx, |app, cx| {
+        app.removal_mode = RemovalMode::Permanent;
+        let junk = app.crumbs_for_path(&junk_path).expect("junk in the tree");
+        app.select(Some(junk.clone()), cx);
+        app.descend(cx);
+        let deeper = app
+            .crumbs_for_path(&deeper_path)
+            .expect("deeper in the tree");
+        app.select(Some(deeper.clone()), cx);
+        app.toggle_mark(&deeper, cx);
+        junk
+    });
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs.clone()),
+        junk,
+        "the test starts inside junk"
+    );
+
+    press(cx, "c");
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Review);
+    press(cx, "enter");
+    press(cx, "enter");
+
+    let epoch = read(&view, cx, |app| app.run_epoch);
+    let mut finished = false;
+    for _ in 0..400 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        finished = update(&view, cx, |app, cx| {
+            app.poll_removal_once(epoch, cx);
+            app.screen == Screen::Done
+        });
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "the removal finished");
+
+    // The walk that follows lands in that directory, not at the scanned root.
+    finish_scan(&view, cx);
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs.clone()),
+        junk,
+        "still inside junk"
+    );
+    assert!(!deeper_path.exists(), "deeper is gone");
+    assert!(
+        junk_path.join("blob.bin").exists(),
+        "the sibling inside junk is untouched"
+    );
+}
+
 /// A subdivided directory keeps a band at the top for its own name, and its
 /// children start below it. That is what makes the inner tiles selectable: the
 /// parent's name never covers them.

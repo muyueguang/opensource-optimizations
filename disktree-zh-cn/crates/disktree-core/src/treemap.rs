@@ -74,7 +74,15 @@ pub enum TileKind {
     Node { crumbs: Vec<usize> },
     /// The tail of a long child list, merged so its area is still accounted
     /// for instead of silently dropped.
-    Others { crumbs: Vec<usize>, count: usize },
+    ///
+    /// `first` is the first child the merge took in, so a click on this tile
+    /// can act on something real — the largest of what it stands for —
+    /// instead of on the directory that owns it.
+    Others {
+        crumbs: Vec<usize>,
+        count: usize,
+        first: Vec<usize>,
+    },
 }
 
 /// One rectangle of the mosaic.
@@ -101,6 +109,10 @@ impl Tile {
         }
     }
 }
+
+/// The most of one level's area the merged tail may take. Past it the tail
+/// stops growing and the room goes to the tiles that can be read and hit.
+const OTHERS_SHARE: f64 = 0.25;
 
 /// How much of the tree to draw, and how finely.
 #[derive(Clone, Debug, PartialEq)]
@@ -231,7 +243,16 @@ fn place_children(
         .collect();
     let tail_count = ranked.len() - kept;
     if tail_count > 0 {
-        values.push(ranked[kept..].iter().map(|(_, value)| *value).sum());
+        let tail: f64 = ranked[kept..].iter().map(|(_, value)| *value).sum();
+        // True to its contents, the leftover tile can still take most of the
+        // level — hundreds of small files outweigh the ninety-six drawn ones,
+        // and the tiles that can actually be read and hit are squeezed into
+        // slivers. Past `OTHERS_SHARE` of the level it stops growing, and the
+        // room it gives up goes to those tiles. Below that share its area is
+        // the honest one, so a small tail looks small.
+        let drawn: f64 = values.iter().sum();
+        let cap = drawn * OTHERS_SHARE / (1.0 - OTHERS_SHARE);
+        values.push(tail.min(cap));
         sources.push(None);
     }
 
@@ -245,10 +266,14 @@ fn place_children(
             continue;
         }
         let Some(index) = sources[slot] else {
+            let mut first = crumbs.clone();
+            // The tail starts at the highest-ranked child it swallowed.
+            first.push(ranked[kept].0);
             out.push(Tile {
                 kind: TileKind::Others {
                     crumbs: crumbs.clone(),
                     count: tail_count,
+                    first,
                 },
                 rect,
                 depth,
@@ -637,6 +662,75 @@ mod tests {
             .collect();
         assert_eq!(others.len(), 1);
         assert!(matches!(others[0].kind, TileKind::Others { count: 6, .. }));
+    }
+
+    #[test]
+    fn the_leftover_points_at_the_first_child_it_swallowed() {
+        let children: Vec<Node> = (0..10)
+            .map(|index| file(&format!("f{index}"), 10 - index))
+            .collect();
+        let root = dir("root", children);
+        let options = LayoutOptions {
+            max_children: 4,
+            ..LayoutOptions::default()
+        };
+        let tiles = layout(&root, &[], area(), Metric::Bytes, &options);
+        let leftover = tiles
+            .iter()
+            .find(|tile| matches!(tile.kind, TileKind::Others { .. }))
+            .expect("a leftover tile");
+        // The tile stands for the level it sits in, but carries where the
+        // merged tail starts: the fifth largest child, `f4`.
+        assert_eq!(leftover.crumbs(), &[][..]);
+        assert!(
+            matches!(leftover.kind, TileKind::Others { ref first, .. } if first == &[4])
+        );
+    }
+
+    #[test]
+    fn a_large_leftover_stops_at_its_share_of_the_level() {
+        // Five hundred equal files: the 404 that do not fit would take four
+        // fifths of the area and squeeze the 96 drawn ones into slivers.
+        let children: Vec<Node> = (0..500).map(|_| file("f", 1)).collect();
+        let root = dir("root", children);
+        let tiles = layout(
+            &root,
+            &[],
+            area(),
+            Metric::Bytes,
+            &LayoutOptions::default(),
+        );
+        let leftover = tiles
+            .iter()
+            .find(|tile| matches!(tile.kind, TileKind::Others { .. }))
+            .expect("a leftover tile");
+        let share = f64::from(leftover.rect.area()) / f64::from(area().area());
+        assert!(
+            share <= OTHERS_SHARE + 0.02,
+            "leftover took {share:.2} of the level"
+        );
+        assert!(matches!(leftover.kind, TileKind::Others { count: 404, .. }));
+    }
+
+    #[test]
+    fn a_small_leftover_keeps_its_true_share() {
+        // Five of a hundred and one: small enough to need no cap, and the cap
+        // must not blow it up either.
+        let children: Vec<Node> = (0..101).map(|_| file("f", 1)).collect();
+        let root = dir("root", children);
+        let tiles = layout(
+            &root,
+            &[],
+            area(),
+            Metric::Bytes,
+            &LayoutOptions::default(),
+        );
+        let leftover = tiles
+            .iter()
+            .find(|tile| matches!(tile.kind, TileKind::Others { .. }))
+            .expect("a leftover tile");
+        let share = f64::from(leftover.rect.area()) / f64::from(area().area());
+        assert!(share < 0.08, "leftover took {share:.2} of the level");
     }
 
     #[test]

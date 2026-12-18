@@ -380,6 +380,10 @@ pub struct Disktree {
     /// Path from the scanned root to the directory currently drawn.
     pub crumbs: Vec<usize>,
     pub selected: Option<Vec<usize>>,
+    /// The selection came from clicking the merged tail, so `enter` acts on
+    /// the child that tile stands for rather than on the parent it is drawn
+    /// in. Cleared by any other selection.
+    others_pick: Option<Vec<usize>>,
     pub hovered: Option<Vec<usize>>,
     pub history: History,
     /// The history button under the pointer, `true` for `<`: its card is
@@ -569,6 +573,7 @@ impl Disktree {
             screen: Screen::Explore,
             crumbs: Vec::new(),
             selected: None,
+            others_pick: None,
             hovered: None,
             history: History::default(),
             history_hover: None,
@@ -1286,6 +1291,18 @@ impl Disktree {
         self.scan_elapsed = self.scan_started.map(|started| started.elapsed());
         if let Some(crumbs) = self.crumbs_for_path(&here) {
             self.crumbs = crumbs;
+        } else {
+            // The directory on screen is gone: fall back to the nearest
+            // ancestor this tree still has, rather than keeping indices that
+            // now address a stranger.
+            let mut crumbs = self.crumbs.clone();
+            while !crumbs.is_empty() {
+                crumbs.pop();
+                if self.node_at(&crumbs).is_some() {
+                    break;
+                }
+            }
+            self.crumbs = crumbs;
         }
         self.selected = selected.and_then(|path| self.crumbs_for_path(&path));
         if let Some(view) = restore.and_then(|restore| restore.view) {
@@ -1988,6 +2005,16 @@ impl Disktree {
     /// Descend into the selected tile, or into the largest child of the
     /// current root when nothing is selected.
     pub fn descend(&mut self, cx: &mut Context<'_, Self>) {
+        // The merged tail is not an entry of its own: it stands for the first
+        // child it swallowed, so entering acts on that instead of on the
+        // directory the tile is drawn in — which is where the reader already
+        // is, and used to make the tile a dead end.
+        if let Some(pick) = self.others_pick.take()
+            && self.node_at(&pick).is_some()
+        {
+            self.open_or_enter(pick, cx);
+            return;
+        }
         let target = match self.selected.clone() {
             // Enter what is selected, however deep: a directory opens itself,
             // a file opens the directory holding it.
@@ -2010,6 +2037,23 @@ impl Disktree {
         };
         let from = self.tile_body(&target).map(|rect| self.view.project(rect));
         self.enter(target, from, cx);
+    }
+
+    /// What the merged tail does when it is acted on: a directory opens
+    /// itself, a file goes to whatever program owns its type.
+    fn open_or_enter(
+        &mut self,
+        target: Vec<usize>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.node_at(&target).is_some_and(Node::is_dir) {
+            let from =
+                self.tile_body(&target).map(|rect| self.view.project(rect));
+            self.enter(target, from, cx);
+        } else {
+            self.select(Some(target.clone()), cx);
+            self.open_target(&target, cx);
+        }
     }
 
     /// Go inside one child of the current root, so that it fills the viewport.
@@ -2292,6 +2336,8 @@ impl Disktree {
         cx: &mut Context<'_, Self>,
     ) {
         self.selected = crumbs;
+        // Any other way of selecting drops what the merged tail stood for.
+        self.others_pick = None;
         cx.notify();
     }
 
@@ -2746,9 +2792,25 @@ impl Disktree {
 
     /// The deepest tile under a viewport point.
     pub fn tile_at(&mut self, x: f32, y: f32) -> Option<Vec<usize>> {
+        self.tile_under(x, y).map(|(crumbs, _)| crumbs)
+    }
+
+    /// The tile under a viewport point and, when it is the merged tail, the
+    /// child that tail stands for.
+    fn tile_under(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> Option<(Vec<usize>, Option<Vec<usize>>)> {
         let (base_x, base_y) = self.view.unproject(x, y);
         let tiles = self.layout()?;
-        hit(tiles, base_x, base_y).map(|tile| tile.crumbs().to_vec())
+        let tile = hit(tiles, base_x, base_y)?;
+        let crumbs = tile.crumbs().to_vec();
+        let first = match &tile.kind {
+            TileKind::Others { first, .. } => Some(first.clone()),
+            TileKind::Node { .. } => None,
+        };
+        Some((crumbs, first))
     }
 
     // ── view ────────────────────────────────────────────────────────────
@@ -3042,9 +3104,12 @@ impl Disktree {
             self.run = None;
             self.marks.clear();
             self.screen = Screen::Done;
-            // The tree on screen is now wrong; start over rather than leaving
-            // numbers that include what was just removed.
-            self.start_scan(cx);
+            // The tree on screen is now wrong, but only where the removal
+            // happened: walk that directory again and splice it back in, so
+            // the reader stays where they were. A full rescan here used to
+            // drop them at the scanned root — and walked the whole drive to
+            // account for one deleted folder.
+            self.refresh_here(cx);
         }
         cx.notify();
         !finished
@@ -3684,17 +3749,20 @@ impl Disktree {
 
         match event.button {
             MouseButton::Left if event.click_count >= 2 => {
-                if let Some(crumbs) = crumbs {
+                if let Some((crumbs, first)) = self.tile_under(x, y) {
+                    // What the tile stands for: itself, or — for the merged
+                    // tail — the first child it swallowed.
+                    let target = first.unwrap_or(crumbs);
                     let is_dir =
-                        self.node_at(&crumbs).is_some_and(Node::is_dir);
-                    self.select(Some(crumbs.clone()), cx);
+                        self.node_at(&target).is_some_and(Node::is_dir);
+                    self.select(Some(target.clone()), cx);
                     if is_dir {
                         self.descend(cx);
                     } else {
                         // A file has nowhere to descend into, so the double
                         // click does what a file manager does with a file:
                         // hands it to whatever program owns its type.
-                        self.open_target(&crumbs, cx);
+                        self.open_target(&target, cx);
                     }
                 }
             }
@@ -3706,6 +3774,16 @@ impl Disktree {
                 }
             }
             MouseButton::Left => {
+                // A click on the merged tail selects what it stands for, so
+                // the keyboard and `enter` act on a real entry rather than on
+                // the directory the tile is drawn in.
+                if let Some((_, first)) = self.tile_under(x, y)
+                    && let Some(first) = first
+                {
+                    self.select(Some(first.clone()), cx);
+                    self.others_pick = Some(first);
+                    return;
+                }
                 let activate = crumbs.as_ref().is_some_and(|crumbs| {
                     self.selected.as_ref() == Some(crumbs)
                         && self.node_at(crumbs).is_some_and(Node::is_dir)
