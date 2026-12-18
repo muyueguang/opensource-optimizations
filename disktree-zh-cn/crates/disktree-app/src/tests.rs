@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use disktree_core::removal::RemovalMode;
 use disktree_core::scan::{ScanOptions, scan};
 use disktree_core::space::{SpaceInfo, Volume};
-use disktree_core::treemap::Tile;
+use disktree_core::treemap::{Tile, TileKind};
 use gpui_kit::{
     Bounds, Context, Entity, Pixels, Point, TestAppContext, VisualTestContext,
     px,
@@ -18,6 +18,53 @@ use gpui_kit::{
 use gpui_omarchy::Theme;
 
 use crate::state::{Disktree, Screen, View};
+
+/// A directory with more children than one level draws, where the first child
+/// the merged tail swallowed is a directory: ninety-six files rank above
+/// `deep`, ten rank below it, so `deep` lands exactly at the cut.
+fn crowded(temp: &tempfile::TempDir) -> PathBuf {
+    let many = temp.path().join("many");
+    std::fs::create_dir_all(many.join("deep")).expect("mkdir");
+    for index in 0..96 {
+        let file = many.join(format!("big{index:03}.bin"));
+        std::fs::write(file, vec![b'x'; 2_000]).expect("write");
+    }
+    std::fs::write(many.join("deep/leaf.bin"), vec![b'x'; 1_500])
+        .expect("write");
+    for index in 0..10 {
+        let file = many.join(format!("mid{index:03}.bin"));
+        std::fs::write(file, vec![b'x'; 1_000]).expect("write");
+    }
+    many
+}
+
+/// Where the merged tail of the level drawn inside `many` is on screen, and
+/// what it stands for.
+fn merged_tail(
+    view: &Entity<Disktree>,
+    cx: &mut Window,
+) -> (Vec<usize>, usize, Point<Pixels>) {
+    update(view, cx, |app, _| {
+        let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+        let merged = tiles
+            .iter()
+            .find(|tile| matches!(&tile.kind, TileKind::Others { .. }))
+            .expect("the merged tail is drawn");
+        let TileKind::Others { first, count, .. } = &merged.kind else {
+            unreachable!("found by kind")
+        };
+        let screen = app.view.project(merged.rect);
+        let origin = app.treemap_origin.get();
+        (
+            first.clone(),
+            *count,
+            Point::new(
+                origin.x + px(screen.x + screen.w / 2.0),
+                origin.y + px(screen.y + screen.h / 2.0),
+            ),
+        )
+    })
+}
 
 /// A small tree on disk: two directories, a nested file, and a hidden one.
 ///
@@ -341,6 +388,115 @@ fn a_removal_keeps_the_reader_in_the_directory_they_were_in(
     assert!(
         junk_path.join("blob.bin").exists(),
         "the sibling inside junk is untouched"
+    );
+}
+
+/// The merged tail is not the directory it is drawn in: over it the pointer,
+/// the keys and the outline all talk about the first child it swallowed.
+#[gpui_kit::test]
+fn the_merged_tail_stands_for_its_first_child(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    crowded(&temp);
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    draw(cx);
+
+    let (first, count, at) = merged_tail(&view, cx);
+    assert_eq!(count, 11, "eleven children do not fit at this level");
+
+    cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::none());
+    draw(cx);
+
+    let (hovered, merged, target) = read(&view, cx, |app| {
+        (
+            app.hovered.clone(),
+            app.hovered_merged.clone(),
+            app.action_target(),
+        )
+    });
+    assert_eq!(
+        merged.as_ref().map(|(count, _)| *count),
+        Some(11),
+        "the tooltip knows how many children the tile holds"
+    );
+    assert_eq!(
+        merged.map(|(_, child)| child).as_deref(),
+        Some(first.as_slice()),
+        "and which one comes first"
+    );
+    assert_eq!(
+        target.as_deref(),
+        Some(first.as_slice()),
+        "a key acts on that child, not on the directory the tile sits in"
+    );
+    assert_ne!(
+        hovered.as_deref(),
+        Some(first.as_slice()),
+        "the tile itself is still drawn in its parent's rectangle"
+    );
+
+    // One click selects the child the tile stands for, and the tile is what
+    // gets outlined: the child has no rectangle of its own to draw on.
+    cx.simulate_mouse_down(
+        at,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        at,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+
+    let (selected, outlined) = update(&view, cx, |app, _| {
+        let mosaic = app.prepare();
+        (
+            app.selected.clone(),
+            mosaic.tiles.iter().filter(|tile| tile.selected).count(),
+        )
+    });
+    assert_eq!(selected.as_deref(), Some(first.as_slice()));
+    assert_eq!(outlined, 1, "the merged tile carries the outline");
+
+    // `enter` then opens it, as the panel and the tooltip promised.
+    press(cx, "enter");
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs.clone()),
+        first,
+        "enter went into the directory the tile stands for"
+    );
+}
+
+/// Double clicking the merged tail opens the first child it stands for, the
+/// same way a file manager opens the first entry of a folder it groups.
+#[gpui_kit::test]
+fn double_clicking_the_merged_tail_opens_its_first_child(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    crowded(&temp);
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    draw(cx);
+
+    let (first, _, at) = merged_tail(&view, cx);
+    let event = gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        modifiers: gpui_kit::Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    };
+    update(&view, cx, |app, cx| app.on_mouse_down(&event, cx));
+    draw(cx);
+
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs.clone()),
+        first,
+        "the double click went into the first child, not into the parent"
     );
 }
 

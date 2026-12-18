@@ -3783,6 +3783,16 @@ fn history_card(app: &Disktree, back: bool, cx: &gpui_kit::App) -> Div {
 /// The tooltip content for the hovered tile: everything the tile cannot show.
 pub fn hover_tooltip(app: &Disktree, cx: &gpui_kit::App) -> Option<Div> {
     let crumbs = app.hovered.as_deref()?;
+    // The merged tail is drawn in the parent's rectangle but stands for its
+    // own children: a card about the parent would describe the directory the
+    // reader is already looking at, and say nothing about what a double click
+    // there opens.
+    if let Some((count, first)) = &app.hovered_merged {
+        let keys = format!(
+            "合并块 \u{00b7} 共 {count} 项 \u{00b7} enter 打开列表第一项"
+        );
+        return node_card(app, first, &keys, cx);
+    }
     let is_dir = app.node_at(crumbs)?.is_dir();
     let keys = if is_dir {
         "space 标记 \u{00b7} enter 进入"
@@ -3945,6 +3955,7 @@ fn help_overlay(
         ("space / x", "标记或取消标记指向的色块"),
         (MODIFIER_CLICK, "标记但不移动选中项"),
         ("双击", "文件用默认程序打开；文件夹照常进入"),
+        ("双击 +N 项", "合并块：打开它合并的第一项，文件夹则进入"),
         ("enter", "进入该目录（任意层级）"),
         ("\u{232b} / esc", "返回上一级目录"),
         ("alt \u{2190} / \u{2192}", "后退或前进，鼠标侧键同样可用"),

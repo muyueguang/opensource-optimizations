@@ -385,6 +385,11 @@ pub struct Disktree {
     /// in. Cleared by any other selection.
     others_pick: Option<Vec<usize>>,
     pub hovered: Option<Vec<usize>>,
+    /// Set while the pointer is over the merged tail: how many children that
+    /// tile stands for and the first of them. The tooltip, the outline and the
+    /// keys then talk about what the tile holds rather than about the
+    /// directory it is drawn in.
+    pub hovered_merged: Option<(usize, Vec<usize>)>,
     pub history: History,
     /// The history button under the pointer, `true` for `<`: its card is
     /// drawn below it for as long as it is.
@@ -575,6 +580,7 @@ impl Disktree {
             selected: None,
             others_pick: None,
             hovered: None,
+            hovered_merged: None,
             history: History::default(),
             history_hover: None,
             pointer_active: false,
@@ -1141,6 +1147,7 @@ impl Disktree {
         self.crumbs.clear();
         self.selected = None;
         self.hovered = None;
+        self.hovered_merged = None;
         self.view = View::default();
         self.cache = None;
         self.insights.clear();
@@ -2346,6 +2353,12 @@ impl Disktree {
     /// otherwise the keyboard selection.
     pub fn action_target(&self) -> Option<Vec<usize>> {
         if self.pointer_active {
+            // The merged tail stands for its first child, exactly as it does
+            // under the mouse: marking the directory it is drawn in would
+            // mark everything the reader happens to be looking at.
+            if let Some((_, first)) = &self.hovered_merged {
+                return Some(first.clone());
+            }
             self.hovered.clone().or_else(|| self.selected.clone())
         } else {
             self.selected.clone()
@@ -2358,7 +2371,12 @@ impl Disktree {
         if self.pointer_active
             && let Some(hovered) = self.hovered.clone()
         {
-            self.selected = Some(hovered);
+            // Over the merged tail the pointer is on a tile that stands for
+            // its first child, so that child is what a key acts on.
+            self.selected = Some(match self.hovered_merged.clone() {
+                Some((_, first)) => first,
+                None => hovered,
+            });
         }
     }
 
@@ -2366,6 +2384,7 @@ impl Disktree {
     /// until the pointer moves again.
     fn forget_hover(&mut self) {
         self.hovered = None;
+        self.hovered_merged = None;
         self.pointer_active = false;
     }
 
@@ -2642,6 +2661,13 @@ impl Disktree {
             let is_covered = !marked.is_empty()
                 && (1..crumbs.len())
                     .any(|length| marked.contains(&crumbs[..length]));
+            // Selecting the child the merged tile stands for outlines the
+            // tile itself: the child has no rectangle of its own to draw on.
+            let stands_for_selection = matches!(
+                &tile.kind,
+                TileKind::Others { first, .. }
+                    if selected.as_deref() == Some(first.as_slice())
+            );
             decorations.push(TileDeco {
                 rect: self.animated_rect(tile.rect),
                 depth: tile.depth,
@@ -2653,7 +2679,8 @@ impl Disktree {
                 marked: is_marked,
                 covered: is_covered,
                 hovered: hovered.as_deref() == Some(crumbs),
-                selected: selected.as_deref() == Some(crumbs),
+                selected: stands_for_selection
+                    || selected.as_deref() == Some(crumbs),
             });
 
             // Labels are chosen in screen space: zooming in makes room for more
@@ -2795,6 +2822,24 @@ impl Disktree {
         self.tile_under(x, y).map(|(crumbs, _)| crumbs)
     }
 
+    /// The tile under a viewport point, with what the merged tail holds when
+    /// that is the tile the point is on.
+    fn under(&mut self, x: f32, y: f32) -> Option<Under> {
+        let (base_x, base_y) = self.view.unproject(x, y);
+        let tiles = self.layout()?;
+        let tile = hit(tiles, base_x, base_y)?;
+        let merged = match &tile.kind {
+            TileKind::Others { count, first, .. } => {
+                Some((*count, first.clone()))
+            }
+            TileKind::Node { .. } => None,
+        };
+        Some(Under {
+            crumbs: tile.crumbs().to_vec(),
+            merged,
+        })
+    }
+
     /// The tile under a viewport point and, when it is the merged tail, the
     /// child that tail stands for.
     fn tile_under(
@@ -2802,15 +2847,8 @@ impl Disktree {
         x: f32,
         y: f32,
     ) -> Option<(Vec<usize>, Option<Vec<usize>>)> {
-        let (base_x, base_y) = self.view.unproject(x, y);
-        let tiles = self.layout()?;
-        let tile = hit(tiles, base_x, base_y)?;
-        let crumbs = tile.crumbs().to_vec();
-        let first = match &tile.kind {
-            TileKind::Others { first, .. } => Some(first.clone()),
-            TileKind::Node { .. } => None,
-        };
-        Some((crumbs, first))
+        let under = self.under(x, y)?;
+        Some((under.crumbs, under.merged.map(|(_, first)| first)))
     }
 
     // ── view ────────────────────────────────────────────────────────────
@@ -3718,8 +3756,10 @@ impl Disktree {
         }
         self.pointer = Some(local);
         self.pointer_active = true;
+        let under = self.under(local.x.as_f32(), local.y.as_f32());
         let previous = self.hovered.clone();
-        self.hovered = self.tile_at(local.x.as_f32(), local.y.as_f32());
+        self.hovered = under.as_ref().map(|under| under.crumbs.clone());
+        self.hovered_merged = under.and_then(|under| under.merged);
         // The cursor tooltip is positioned from `pointer`, so a move *within*
         // one tile still has to repaint — otherwise the tooltip sticks where
         // the tile was first entered until the hover target changes.
@@ -3731,6 +3771,7 @@ impl Disktree {
     pub fn on_mouse_leave(&mut self, cx: &mut Context<'_, Self>) {
         self.pointer = None;
         self.pointer_active = false;
+        self.hovered_merged = None;
         if self.hovered.take().is_some() {
             cx.notify();
         }
@@ -3932,6 +3973,15 @@ impl Direction {
             }
         }
     }
+}
+
+/// What a point in the treemap is over.
+struct Under {
+    /// The tile's own crumbs — the parent's, for the merged tail, which is
+    /// drawn in the rectangle of the directory it summarizes.
+    crumbs: Vec<usize>,
+    /// How many children the merged tail stands for, and the first of them.
+    merged: Option<(usize, Vec<usize>)>,
 }
 
 /// A tile's label, resolved for painting.

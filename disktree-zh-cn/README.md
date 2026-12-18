@@ -91,7 +91,7 @@ cargo build --release -p disktree-app
 自检：
 
 ```bash
-cargo test --release      # 95 + 160 + 3 全绿
+cargo test --release      # 97 + 160 + 3 全绿
 cargo xtask lint          # rustfmt --check + clippy -D warnings
 ```
 
