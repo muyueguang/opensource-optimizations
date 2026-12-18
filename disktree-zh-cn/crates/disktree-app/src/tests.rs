@@ -55,10 +55,21 @@ fn view_over<'a>(
     root: &Path,
     cx: &'a mut TestAppContext,
 ) -> (Entity<Disktree>, &'a mut Window) {
-    let tree = scan(root, options()).expect("scan the fixture");
+    view_over_with(root, options(), cx)
+}
+
+/// The same window over a walk made with `options`: the app's own defaults
+/// where a test is about what the shipped build measures, not what the
+/// fixture counts.
+fn view_over_with<'a>(
+    root: &Path,
+    options: ScanOptions,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Disktree>, &'a mut Window) {
+    let tree = scan(root, options.clone()).expect("scan the fixture");
     let root_path = root.to_path_buf();
     let (view, cx) = cx.add_window_view(move |_, cx| {
-        Disktree::with_tree(root_path.clone(), tree, options(), 3, cx)
+        Disktree::with_tree(root_path.clone(), tree, options, 3, cx)
     });
     let focus = view.read_with(cx, |app, _| app.focus.clone());
     cx.update(|window, cx| window.focus(&focus, cx));
@@ -1904,6 +1915,11 @@ fn a_drive_root_has_no_siblings_to_offer() {
 
 /// Nothing changed while the window was away: no walk starts, so coming back
 /// to an untouched window costs one `read_dir` and nothing else.
+///
+/// Apparent sizes here, so the assertion is about the names and the ages the
+/// tree holds; the shipped build measures blocks, which this test does not
+/// pretend to. [`coming_back_leaves_an_unchanged_directory_alone_by_default`]
+/// covers that.
 #[gpui_kit::test]
 fn coming_back_leaves_an_unchanged_directory_alone(cx: &mut TestAppContext) {
     cx.update(gpui_omarchy::init);
@@ -1918,6 +1934,97 @@ fn coming_back_leaves_an_unchanged_directory_alone(cx: &mut TestAppContext) {
     });
     assert!(!changed, "the listing is the one the tree was drawn from");
     assert!(!scanning, "so nothing is walked");
+}
+
+/// The same, with the options the app actually ships: a file is stored as the
+/// blocks it occupies and read back as its length, so no file is ever the size
+/// the tree remembers — comparing those two numbers made every visit to the
+/// window walk the directory again.
+#[gpui_kit::test]
+fn coming_back_leaves_an_unchanged_directory_alone_by_default(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over_with(&root, ScanOptions::default(), cx);
+    draw(cx);
+
+    let (changed, scanning) = update(&view, cx, |app, cx| {
+        app.reload_if_changed(cx);
+        (app.listing_changed(), app.scan.is_some())
+    });
+    assert!(!changed, "an untouched level is the one the tree drew");
+    assert!(!scanning, "so coming back costs one read_dir");
+}
+
+/// A file that appeared while the window was away is what the reload is for.
+#[gpui_kit::test]
+fn a_file_that_appeared_wakes_the_window(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over_with(&root, ScanOptions::default(), cx);
+    draw(cx);
+
+    std::fs::write(root.join("新增.txt"), b"x").expect("write");
+    let changed = update(&view, cx, |app, _| app.listing_changed());
+    assert!(changed, "a new file is a change the reader can see");
+}
+
+/// A folder that appeared wakes the window, unless it is one the walk skips
+/// on purpose: another volume, a cloud placeholder, a folder it cannot open.
+/// This one is a plain folder of the reader's, the kind an undo brings back.
+#[gpui_kit::test]
+fn a_folder_that_appeared_wakes_the_window(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over_with(&root, ScanOptions::default(), cx);
+    draw(cx);
+
+    std::fs::create_dir(root.join("新目录")).expect("mkdir");
+    let changed = update(&view, cx, |app, _| app.listing_changed());
+    assert!(changed, "a folder the reader made is a change");
+}
+
+/// A link is not a folder the walk would take, so it does not wake the window
+/// on its own.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_link_that_appeared_waits_for_the_reader(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over_with(&root, ScanOptions::default(), cx);
+    draw(cx);
+
+    std::fs::create_dir(root.join("别处")).expect("mkdir");
+    std::os::unix::fs::symlink(root.join("别处"), root.join("链接"))
+        .expect("symlink");
+    let changed = update(&view, cx, |app, _| app.listing_changed());
+    assert!(!changed, "a link is not a folder the walk descends into");
+}
+
+/// A file edited in place moves its write time, and that is the signal.
+#[gpui_kit::test]
+fn a_file_that_changed_wakes_the_window(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    // A file of the level on screen: the walk dates the files it lists, and
+    // the root the fixture makes holds only folders.
+    let probe = root.join("probe.txt");
+    std::fs::write(&probe, b"one").expect("write");
+    let (view, cx) = view_over_with(&root, ScanOptions::default(), cx);
+    draw(cx);
+
+    // The tree remembers whole seconds, so the rewrite has to land in a later
+    // one to be a change at the resolution the comparison works at.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    std::fs::write(&probe, b"two").expect("rewrite");
+    let changed = update(&view, cx, |app, _| app.listing_changed());
+    assert!(changed, "a rewritten file is a change");
 }
 
 /// Escape stops a widening scan and keeps the tree it started from.
@@ -2182,4 +2289,53 @@ fn the_power_menu_offers_only_what_the_cpus_can_tell_apart(
     cx.simulate_click(toggle.center(), Modifiers::none());
     draw(cx);
     assert!(read(&view, cx, |app| app.power_menu.is_none()));
+}
+
+/// A directory that changed while the window stayed open is walked again
+/// without being cleared first: the tree on screen stays drawn, so no
+/// scanning panel takes over and nothing flashes.
+#[gpui_kit::test]
+fn a_reload_splices_instead_of_clearing(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over_with(&root, ScanOptions::default(), cx);
+    draw(cx);
+
+    std::fs::write(root.join("新增.txt"), b"x").expect("write");
+    let (tree_drawn, walking) = update(&view, cx, |app, cx| {
+        app.reload_here(cx);
+        (app.tree.is_some(), app.scan.is_some())
+    });
+    assert!(tree_drawn, "the tree stays on screen while the walk runs");
+    assert!(walking, "and that walk is the one that lands in it");
+
+    // The root is spliced too, not cleared: a change noticed at the root of
+    // the scan is the same silent catch-up.
+    let (tree_drawn, walking) = update(&view, cx, |app, cx| {
+        app.crumbs.clear();
+        app.splice_here(cx);
+        (app.tree.is_some(), app.scan.is_some())
+    });
+    assert!(tree_drawn, "the root stays drawn as well");
+    assert!(walking, "and is walked in place");
+}
+
+/// A watch on a real directory reports a file made in it, once the events
+/// have settled: this is what makes the window follow Explorer.
+#[test]
+fn a_watch_notices_a_file_made_beside_it() {
+    let temp = fixture();
+    let watch = crate::watch::LayerWatch::start(temp.path()).expect("a watch");
+    std::fs::write(temp.path().join("新增.txt"), b"x").expect("write");
+
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if watch.take_if_settled() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the watch did not report a file made beside it");
 }

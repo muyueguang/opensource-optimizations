@@ -24,6 +24,7 @@ mod tests;
 mod treemap_view;
 mod ui;
 mod views;
+mod watch;
 mod widgets;
 
 use std::path::PathBuf;

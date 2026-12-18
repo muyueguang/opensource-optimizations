@@ -2680,7 +2680,7 @@ fn key_bar(app: &Disktree, theme: &Theme, cx: &App) -> Div {
                 .child(format!("{:.1}\u{00d7}", app.view.scale)),
         );
     }
-    let scan = if app.scan.is_some() {
+    let scan = if app.scan.is_some() && !app.silent {
         format!(
             "扫描中 \u{00b7} {} 项 \u{00b7} {}",
             widgets::human_count(app.progress.files),

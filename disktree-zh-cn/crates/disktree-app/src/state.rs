@@ -22,7 +22,7 @@ use disktree_core::scan::{Known, ScanHandle, ScanOptions, ScanSnapshot};
 use disktree_core::space::{
     SpaceInfo, device_for, space_info, volume_root_for,
 };
-use disktree_core::tree::{Metric, Node, aggregate, path_of};
+use disktree_core::tree::{Metric, Node, NodeKind, aggregate, path_of};
 use disktree_core::treemap::{
     LayoutOptions, Rect, Tile, TileKind, hit, layout_filtered,
 };
@@ -365,6 +365,16 @@ pub struct Disktree {
     pub scan_epoch: u64,
     pub progress: ScanSnapshot,
     pub scan_error: Option<String>,
+    /// The watch on the directory on screen, when the platform offers one:
+    /// it is what makes a change made elsewhere show up without coming back
+    /// to the window. `None` while the tree is not there yet, or when the
+    /// directory cannot be watched, which leaves the reload on activation.
+    watch: Option<crate::watch::LayerWatch>,
+    /// The walk in flight is a catch-up nobody asked for: the status line
+    /// keeps its settled wording instead of counting a scan the reader did
+    /// not start. Cleared when that walk lands, or when one of the reader's
+    /// own replaces it.
+    pub silent: bool,
 
     pub screen: Screen,
     /// Path from the scanned root to the directory currently drawn.
@@ -554,6 +564,8 @@ impl Disktree {
             scan_epoch: 0,
             progress: ScanSnapshot::default(),
             scan_error: None,
+            watch: None,
+            silent: false,
             screen: Screen::Explore,
             crumbs: Vec::new(),
             selected: None,
@@ -650,6 +662,7 @@ impl Disktree {
         disktree_core::removal::prime_mount_points();
         tree.start_scan(cx);
         Self::start_space_ticker(cx);
+        Self::start_watch_ticker(cx);
         tree
     }
 
@@ -997,6 +1010,8 @@ impl Disktree {
         self.progress = scan.progress.snapshot();
         self.scan_elapsed = self.scan_started.map(|started| started.elapsed());
         self.scan_root.clone_from(&self.root_path);
+        // Whatever was being walked is over, silent or not.
+        self.silent = false;
         cx.notify();
     }
 
@@ -1108,6 +1123,8 @@ impl Disktree {
         // A walk that starts now is what lands next: a restore meant for a
         // walk the reader has replaced would put back the wrong tree's state.
         self.refresh_restore = None;
+        // A walk the reader started counts itself out loud.
+        self.silent = false;
         // A widening or a root walk lands as a tree of its own; nothing is
         // spliced into the tree on screen.
         self.splice_at = None;
@@ -1148,8 +1165,11 @@ impl Disktree {
     /// `rescan_here` without the side effects a deliberate rescan has: the
     /// directory does not become the remembered start or a recent root,
     /// because the reader did not choose it — the app noticed it had changed.
-    fn reload_here(&mut self, cx: &mut Context<'_, Self>) {
-        self.refresh_here(cx);
+    pub(crate) fn reload_here(&mut self, cx: &mut Context<'_, Self>) {
+        // Spliced rather than re-scanned: coming back to the window must not
+        // clear the tree and put the scanning panel up for a directory that
+        // was only being looked at.
+        self.splice_here(cx);
     }
 
     /// Walk the directory on screen again and put the result back where it
@@ -1171,18 +1191,35 @@ impl Disktree {
             self.start_scan(cx);
             return;
         }
+        self.splice_here(cx);
+    }
+
+    /// Walk the directory on screen and splice the result in, at any depth,
+    /// the scanned root included: the tree on screen stays drawn until the
+    /// walk lands, so nothing is cleared and no scanning panel takes over.
+    /// This is what a change noticed on disk uses — `r` at the root still
+    /// makes the plain rescan that redraws the figures from scratch.
+    pub(crate) fn splice_here(&mut self, cx: &mut Context<'_, Self>) {
+        if self.tree.is_none() {
+            self.start_scan(cx);
+            return;
+        }
+        let here = self.current_path();
         if let Some(scan) = &self.scan {
             scan.cancel();
         }
         self.scan_epoch += 1;
         let epoch = self.scan_epoch;
-        self.progress = ScanSnapshot::default();
         self.scan_error = None;
+        // Nobody asked for this walk: the status line says what it last
+        // settled on, not that a scan is running. Its figures are left as
+        // they are until the walk lands, so the line never counts a walk the
+        // reader did not start.
+        self.silent = true;
         // A restore meant for a walk this one replaces would put back the
         // wrong state; a caller that has one of its own sets it afterwards.
         self.refresh_restore = None;
         self.scan_started = Some(Instant::now());
-        self.scan_elapsed = None;
         self.splice_at = Some(self.crumbs.clone());
         self.scan = Some(ScanHandle::spawn(here, self.options.clone()));
         Self::poll_scan(epoch, cx);
@@ -1314,8 +1351,15 @@ impl Disktree {
     }
 
     /// Whether the directory on screen differs from the tree that drew it:
-    /// names added, dropped or renamed, or a file whose size or write time
-    /// moved. One `read_dir` of the directory itself, no walking below it.
+    /// names added, dropped or renamed, or a file whose write time moved. One
+    /// `read_dir` of the directory itself, no walking below it.
+    ///
+    /// A file's length is not compared. The tree stores the blocks a file
+    /// occupies — a 1,000 byte file in a 4 KiB cluster is 4,096 there — while
+    /// `metadata` reports the length, so the two disagree for every file that
+    /// is not a whole number of clusters, and every visit to the window would
+    /// walk the directory again. The write time moves with the contents, so it
+    /// is what says whether a file still holds what it held.
     pub(crate) fn listing_changed(&self) -> bool {
         let Some(node) = self.current() else {
             return false;
@@ -1324,28 +1368,15 @@ impl Disktree {
             // Gone or unreadable: the tree cannot be right about it.
             return true;
         };
-        let mut seen = 0;
+        // One pass over the directory and one lookup per name: a level of
+        // thirty thousand entries must not be compared name against name.
+        let mut on_disk: FxHashMap<String, (bool, bool, i64)> =
+            FxHashMap::default();
         for entry in read.flatten() {
-            let name = entry.file_name();
-            let Some(child) = node
-                .children
-                .iter()
-                .find(|child| child.name.as_ref() == name.to_string_lossy())
-            else {
-                return true;
-            };
-            seen += 1;
             let Ok(meta) = entry.metadata() else {
+                // An entry whose facts cannot be read cannot be vouched for.
                 return true;
             };
-            if !meta.is_file() {
-                continue;
-            }
-            // A second name of a hardlink is charged nothing, so its size is
-            // no evidence either way; the write time still is.
-            if child.bytes != 0 && meta.len() != child.bytes {
-                return true;
-            }
             let written = meta
                 .modified()
                 .ok()
@@ -1355,11 +1386,94 @@ impl Disktree {
                 .map_or(0, |since| {
                     i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
                 });
-            if child.modified != 0 && written != child.modified {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            on_disk.insert(name, (meta.is_file(), meta.is_dir(), written));
+        }
+        for child in &node.children {
+            let Some((is_file, _, written)) = on_disk.get(child.name.as_ref())
+            else {
+                // Deleted or renamed since the walk.
+                return true;
+            };
+            // Only a file carries the walk's write time; a folder's own age
+            // is not part of what the tree drew.
+            if *is_file
+                && child.kind == NodeKind::File
+                && child.modified != 0
+                && *written != child.modified
+            {
                 return true;
             }
         }
-        seen != node.children.len()
+        // A file that appeared is a change the reader is looking for. A folder
+        // may be one the walk skips on purpose — another volume, a cloud
+        // placeholder, a directory it could not open — and walking such a
+        // level on every visit is worse than waiting for `r`. So a folder
+        // wakes the window only when the walk would have taken it: on this
+        // volume, not a placeholder, and openable. Anything else is a folder
+        // the reader made, which is exactly what they expect to come back
+        // after an undo.
+        let known: FxHashSet<&str> = node
+            .children
+            .iter()
+            .map(|child| child.name.as_ref())
+            .collect();
+        let here = self.current_path();
+        on_disk.iter().any(|(name, (is_file, is_dir, _))| {
+            if known.contains(name.as_str()) {
+                return false;
+            }
+            *is_file || (*is_dir && Self::listable_dir(&here.join(name)))
+        })
+    }
+
+    /// Whether a folder the tree does not hold is one the walk would have
+    /// taken. The walk skips three kinds: a folder on another volume, a cloud
+    /// placeholder whose listing would make the provider fetch it, and one it
+    /// could not open. A folder that is none of those is the reader's own, and
+    /// the window should show it.
+    #[cfg(windows)]
+    fn listable_dir(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt as _;
+        // `FILE_ATTRIBUTE_REPARSE_POINT`: a junction, a mounted folder or a
+        // link. `RECALL_ON_OPEN` / `RECALL_ON_DATA_ACCESS`: entries that live
+        // only in the cloud.
+        const SKIP: u32 = 0x400 | 0x40_000 | 0x400_000;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.file_attributes() & SKIP != 0 {
+            return false;
+        }
+        fs::read_dir(path).is_ok()
+    }
+
+    /// As above: a mount point elsewhere is a folder whose device differs
+    /// from its parent's.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn listable_dir(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(parent_meta) = fs::metadata(parent) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.dev() != parent_meta.dev() {
+            return false;
+        }
+        fs::read_dir(path).is_ok()
+    }
+
+    /// `false` on macOS: an evicted iCloud or File Provider folder carries a
+    /// flag `std` does not expose, and listing one would make the provider
+    /// fetch it, so such a folder waits for `r` as it always has.
+    #[cfg(target_os = "macos")]
+    fn listable_dir(_path: &Path) -> bool {
+        false
     }
 
     /// The selected entry as a path, so it survives a tree that renumbers.
@@ -1423,16 +1537,25 @@ impl Disktree {
         let Some(scan) = &self.scan else {
             return false;
         };
-        self.progress = scan.progress.snapshot();
+        let settled = scan.progress.snapshot();
+        // A silent catch-up leaves the status line as it settled until its
+        // walk lands, so the line never counts work nobody asked for.
+        if !self.silent {
+            self.progress.clone_from(&settled);
+        }
         let Some(outcome) = scan.poll() else {
             cx.notify();
             return true;
         };
         match outcome {
             Ok(node) => {
+                // The walk is over, silent or not.
+                self.silent = false;
                 // A walk that refreshes one directory does not become a tree
                 // of its own: it lands inside the tree on screen.
                 if let Some(crumbs) = self.splice_at.take() {
+                    // The line catches up in one step, when the walk lands.
+                    self.progress.clone_from(&settled);
                     self.land_subtree(&crumbs, node, cx);
                     self.scan = None;
                     self.progress.finished = true;
@@ -1532,8 +1655,49 @@ impl Disktree {
         .detach();
     }
 
-    // ── navigation ──────────────────────────────────────────────────────
+    /// The watch on the directory on screen, looked at four times a second:
+    /// it follows a walk into another directory, and walks that directory
+    /// again once the events from elsewhere have settled. Cheap when idle —
+    /// two flags — and silent when it fires: the tree stays drawn until the
+    /// new one is spliced in where it stands.
+    fn start_watch_ticker(cx: &Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let ok = this.update(cx, Self::watch_tick_once).is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 
+    /// One look at the watch. Only the directory on screen is followed; a
+    /// dialog, a removal or a walk of its own owns the tree, so the events
+    /// stay flagged and the walk happens once that work is done.
+    fn watch_tick_once(&mut self, cx: &mut Context<'_, Self>) {
+        if self.screen != Screen::Explore || self.tree.is_none() {
+            return;
+        }
+        let here = self.current_path();
+        if self.watch.as_ref().is_none_or(|watch| watch.path != here) {
+            self.watch = crate::watch::LayerWatch::start(&here);
+        }
+        if self.confirm_open || self.run.is_some() || self.scan.is_some() {
+            return;
+        }
+        let Some(watch) = &self.watch else {
+            return;
+        };
+        if watch.take_if_settled() {
+            self.splice_here(cx);
+        }
+    }
+
+    // ── navigation ──────────────────────────────────────────────────────
     pub fn tree(&self) -> Option<&Node> {
         self.tree.as_deref()
     }
