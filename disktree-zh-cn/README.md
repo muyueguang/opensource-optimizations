@@ -6,7 +6,7 @@
 
 - 上游仓库：<https://github.com/tobi/disktree>
 - 上游版本：`v0.11.0`（[发布页](https://github.com/tobi/disktree/releases/tag/v0.11.0)）
-- 本版：`0.11.0-zh-cn.6`（[已发布](https://github.com/muyueguang/opensource-optimizations/releases/tag/v0.11.0-zh-cn.6)）
+- 本版：`0.11.0-zh-cn.7`（本地待发布）；上一版 `.6` [已发布](https://github.com/muyueguang/opensource-optimizations/releases/tag/v0.11.0-zh-cn.6)
 - 平台：Windows x86_64（单文件免安装 exe）
 
 ![主界面](docs/截图-主界面.png)
@@ -37,7 +37,8 @@ DiskTree 把一块磁盘或一个目录画成矩形树图，块的大小代表�
 - **exe 带版本信息**：属性里能看到产品名、文件版本与版权行，方便区分多个构建。
 - **`r` 与 `shift+r`**：`r` 只重扫当前这一层，`shift+r` 从扫描根整盘重扫；键盘操作不再隐藏鼠标指针。
 - **最近打开的目录**：`shift+v` 或点面包屑末尾「…」，列出打开过的根目录（最多 10 条）；第一行是上次关闭时停留的那一层，行尾标「上次关闭时」；路径过长时按显示列宽中间省略（省略号居中），鼠标停上去看完整路径；浮层开着时不再弹方块详情小卡，右侧「选中项」也不再跟着鼠标变。
-- **切回窗口自动刷新**：在别的程序里改了当前这层，切回即看到变化，层级、缩放与选中项按路径原地恢复；筛选态改为提示「目录已变化 · 按 r 重扫」。
+- **实时文件监视**：在资源管理器里新建 / 删除 / 改名文件或文件夹，约 0.4 秒后视图自己更新，窗口失焦也一样，不用按 `r`、不用切回来；只监视当前层，结果原地接回整棵树，底栏不出现「扫描中」「已扫描 0 项」过渡帧。
+- **切回窗口自动刷新（兜底）**：监视起不来（网络盘、权限不足）时，切回窗口比对一次；层级、缩放与选中项按路径原地恢复，筛选态改为提示「目录已变化 · 按 r 重扫」。
 - **重扫不挪根**：`r` 与切回刷新只重扫当前层并把结果接回原树，扫描根、面包屑与底部统计不再跟着跳。
 - **左上角统计跟随当前目录**：显示「当前目录 · 体积 · 文件数 · 目录数」，不再是整盘合计。
 - **根面包屑「▾」**：根是子目录时，根段带「▾」，可列出父目录下的同级文件夹并一键换根。
@@ -72,7 +73,7 @@ DiskTree 把一块磁盘或一个目录画成矩形树图，块的大小代表�
 
 - 便携版：到 [Releases](https://github.com/muyueguang/opensource-optimizations/releases) 页下载 `disktree-0.11.0-zh-cn-x86_64-windows.zip`，解压双击 `disktree.exe`，无需安装，不需要管理员权限。仓库里只放源码和文档，不放编译产物。
 - 首次启动扫描当前用户目录；之后回到上次停留的目录。
-- 常用按键与说明见 [`docs/使用说明.txt`](docs/使用说明.txt)，完整变更见 [`docs/发行说明-0.11.0-zh-cn.6.md`](docs/发行说明-0.11.0-zh-cn.6.md)。
+- 常用按键与说明见 [`docs/使用说明.txt`](docs/使用说明.txt)，完整变更见 [`docs/发行说明-0.11.0-zh-cn.7.md`](docs/发行说明-0.11.0-zh-cn.7.md)。
 - 想回到用户目录启动：删掉 exe 旁边的 `last-root.txt`。
 
 ## 从源码构建
@@ -87,7 +88,7 @@ cargo build --release -p disktree-app
 自检：
 
 ```bash
-cargo test --release      # 88 + 157 + 3 全绿
+cargo test --release      # 94 + 157 + 3 全绿
 cargo xtask lint          # rustfmt --check + clippy -D warnings
 ```
 
