@@ -4,8 +4,9 @@
 //! decisions — what is selected, what a mark means, what a key does, when to
 //! re-scan — live here so they can be reasoned about in one place.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,29 +25,128 @@ use disktree_core::space::{
 };
 use disktree_core::tree::{Metric, Node, NodeKind, aggregate, path_of};
 use disktree_core::treemap::{
-    LayoutOptions, Rect, Tile, TileKind, hit, layout_filtered,
+    LayoutOptions, Order, Rect, Tile, TileKind, hit, layout_ordered,
 };
 use gpui_kit::{
     Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, NavigationDirection, Pixels, Point, Render, ScrollDelta,
-    ScrollHandle, ScrollWheelEvent, Size, Subscription, Window, px, size,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Render,
+    ScrollDelta, ScrollHandle, ScrollWheelEvent, Size, Subscription, Window,
+    px, size,
 };
 use gpui_omarchy::Status;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::file_kinds::{self, FixedKind, RawType};
+use crate::file_times::FileTimes;
 use crate::git::GitState;
-
 use crate::marks::{Marks, display_path, is_hidden};
+use crate::palette::{self, ColorKey, Tone};
 use crate::treemap_view::{Mosaic, TileDeco};
 
 /// What a tile's colour says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorMode {
-    /// The kind of data it is.
+    /// The file's type, by extension (or the dominant type inside a folder).
     #[default]
-    Kind,
+    Type,
     /// How long since anything in it was written.
     Age,
+}
+
+/// What the sibling list and the Tab walk are ordered by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortKey {
+    /// Name, case-insensitive.
+    Name,
+    /// Bytes, the subtree total.
+    #[default]
+    Bytes,
+    /// Files at or beneath the node.
+    Files,
+    /// Newest write time beneath the node.
+    Modified,
+}
+
+impl SortKey {
+    /// Every key, in the order the sort menu lists them.
+    pub const ALL: [Self; 4] =
+        [Self::Name, Self::Bytes, Self::Files, Self::Modified];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "名称",
+            Self::Bytes => "大小",
+            Self::Files => "文件数",
+            Self::Modified => "时间",
+        }
+    }
+
+    /// Element id of its row in the sort menu.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Name => "sort-name",
+            Self::Bytes => "sort-bytes",
+            Self::Files => "sort-files",
+            Self::Modified => "sort-time",
+        }
+    }
+}
+
+/// How the sibling list is ordered: the field, and which end first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sort {
+    pub key: SortKey,
+    /// Largest (or Z→A, newest) first. `true` by default, so the largest
+    /// entry is still row one until the reader picks something else.
+    pub desc: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Bytes,
+            desc: true,
+        }
+    }
+}
+
+impl Sort {
+    /// Order two children of the same directory.
+    ///
+    /// Ties fall back to the name, ascending, so the list never reshuffles
+    /// between two frames.
+    pub fn cmp_nodes(self, left: &Node, right: &Node) -> std::cmp::Ordering {
+        let order = match self.key {
+            SortKey::Name => cmp_names(&left.name, &right.name),
+            SortKey::Bytes => left.bytes.cmp(&right.bytes),
+            SortKey::Files => left.files.cmp(&right.files),
+            SortKey::Modified => left.modified.cmp(&right.modified),
+        };
+        let order = if self.desc { order.reverse() } else { order };
+        order.then_with(|| cmp_names(&left.name, &right.name))
+    }
+}
+
+/// Names compared case-insensitively, without allocating a lowercased copy
+/// per comparison; an exact-case compare breaks the tie.
+fn cmp_names(left: &str, right: &str) -> std::cmp::Ordering {
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(right.chars().flat_map(char::to_lowercase))
+        .then_with(|| left.cmp(right))
+}
+
+/// The mosaic order that matches the reader's sort. Size and file count both
+/// order by the layout metric, which the mode already set to what they mean.
+const fn layout_order(sort: Sort) -> Order {
+    match (sort.key, sort.desc) {
+        (SortKey::Name, false) => Order::NameAsc,
+        (SortKey::Name, true) => Order::NameDesc,
+        (SortKey::Bytes | SortKey::Files, false) => Order::AreaAsc,
+        (SortKey::Bytes | SortKey::Files, true) => Order::AreaDesc,
+        (SortKey::Modified, false) => Order::ModifiedOldest,
+        (SortKey::Modified, true) => Order::ModifiedNewest,
+    }
 }
 
 /// A trail crumb's sibling menu, open.
@@ -108,10 +208,20 @@ pub enum Crumb {
 }
 
 /// The side panel's width in rem: default and limits. In rem, so interface
-/// zoom scales it with everything it holds.
-pub const PANEL_REMS: f32 = 23.0;
+/// zoom scales it with everything it holds. The narrowest panel is the
+/// default, with the drag handle at the far right.
 pub const PANEL_MIN_REMS: f32 = 17.0;
 pub const PANEL_MAX_REMS: f32 = 44.0;
+pub const PANEL_REMS: f32 = PANEL_MIN_REMS;
+
+/// Clamp a remembered or dragged panel width to its usable range.
+pub const fn clamp_panel_rems(rems: f32) -> f32 {
+    if rems.is_finite() {
+        rems.clamp(PANEL_MIN_REMS, PANEL_MAX_REMS)
+    } else {
+        PANEL_REMS
+    }
+}
 
 /// The panel width, in rem, for its left edge at `pointer_x` in a window
 /// `viewport` pixels wide: between its limits, and never so wide that the
@@ -167,7 +277,23 @@ impl View {
     /// Past this, zooming again descends into whatever is under the cursor
     /// instead of magnifying further: the continuous "keep zooming and you are
     /// inside" gesture, with a breadcrumb to walk back out.
-    pub const MAX_SCALE: f32 = 5.0;
+    pub const MAX_SCALE: f32 = 10.0;
+
+    /// How much of the viewport a directory has to cover before the wheel
+    /// goes inside it rather than magnifying it further. A little under a
+    /// full fit, so the last notch that fills the screen is not wasted.
+    pub const DESCEND_FILL: f32 = 0.7;
+
+    /// The most the wheel magnifies before going inside one directory. Filling
+    /// the viewport is the natural stopping point, but a small directory would
+    /// need dozens of notches to get there, so it is capped well below
+    /// `MAX_SCALE`: past this the wheel descends instead of magnifying.
+    pub const DESCEND_CAP: f32 = 3.0;
+
+    /// Zoom notches on the selected tile that walk one level down the path to
+    /// it. One: click a deep tile, scroll once, arrive at its parent; scroll
+    /// again, arrive at the next level, and so on to the tile itself.
+    pub const DRILL_NOTCHES: u8 = 1;
 
     pub fn project(&self, rect: Rect) -> Rect {
         Rect::new(
@@ -234,6 +360,26 @@ impl View {
             origin_y: self.origin_y.clamp(0.0, max_y),
         }
     }
+}
+
+/// How far a middle-button press may travel before it counts as a pan rather
+/// than a mark, in window pixels.
+const PAN_SLOP: f32 = 4.0;
+
+/// A middle-button press in the mosaic, in flight.
+///
+/// Held down and moved it pans the view; released where it went down it marks
+/// the tile under it, which is what a middle click has always done.
+#[derive(Clone, Copy, Debug)]
+struct Pan {
+    /// Where the pointer was when the button went down.
+    start: Point<Pixels>,
+    /// What the view was then: the pan is measured from here rather than
+    /// accumulated, so repeated moves cannot drift.
+    origin_x: f32,
+    origin_y: f32,
+    /// The press travelled past `PAN_SLOP`, so it is a pan and not a mark.
+    moved: bool,
 }
 
 /// A layout transition: the region the user is looking at, and where that same
@@ -320,6 +466,8 @@ struct LayoutKey {
     options: LayoutOptions,
     /// Bumped whenever the applied filter changes.
     filter: u64,
+    /// The order tiles are placed in; a change re-lays the level out.
+    sort: Sort,
 }
 
 /// Directories left behind and come back from, for `<` and `>`.
@@ -343,6 +491,184 @@ pub struct RunSummary {
     pub removed: u64,
     pub bytes: u64,
     pub failed: usize,
+}
+
+/// One entry of the colour key over the mosaic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegendItem {
+    pub color: ColorKey,
+    pub label: String,
+}
+
+/// How many common kinds the legend gives their own entry; anything past
+/// that reads as「其他」. All fixed kinds fit, so each gets a colour.
+const MAX_LEGEND_FIXED: usize = FixedKind::ALL.len();
+const MAX_LEGEND_DYNAMIC: usize = ColorKey::DYNAMIC_COUNT;
+
+/// The file types found under the directory on screen, and the colours handed
+/// to the ones without a fixed hue.
+#[derive(Clone, Debug, Default)]
+struct TypeAlloc {
+    /// Common kinds shown with their fixed colour, largest first.
+    fixed: Vec<FixedKind>,
+    /// Unknown extensions given a dynamic colour, largest first.
+    dynamic: Vec<(String, u8)>,
+    /// Some bytes belong to a type with no entry of its own.
+    has_other: bool,
+}
+
+impl TypeAlloc {
+    fn from_totals(totals: &[(RawType, u64)]) -> Self {
+        let fixed: Vec<FixedKind> = totals
+            .iter()
+            .filter_map(|(raw, _)| match raw {
+                RawType::Fixed(kind) => Some(*kind),
+                _ => None,
+            })
+            .take(MAX_LEGEND_FIXED)
+            .collect();
+        let dynamic: Vec<(String, u8)> = totals
+            .iter()
+            .filter_map(|(raw, _)| match raw {
+                RawType::UnknownExt(extension) => Some(extension.clone()),
+                _ => None,
+            })
+            .take(MAX_LEGEND_DYNAMIC)
+            .enumerate()
+            .map(|(index, extension)| (extension, index as u8))
+            .collect();
+        let has_other = totals.iter().any(|(raw, _)| match raw {
+            RawType::Fixed(kind) => !fixed.contains(kind),
+            RawType::UnknownExt(extension) => {
+                !dynamic.iter().any(|(shown, _)| shown == extension)
+            }
+            RawType::NoType => true,
+        });
+        Self {
+            fixed,
+            dynamic,
+            has_other,
+        }
+    }
+
+    fn resolve(&self, raw: &RawType) -> ColorKey {
+        match raw {
+            RawType::Fixed(kind) if self.fixed.contains(kind) => {
+                ColorKey::Fixed(*kind)
+            }
+            RawType::UnknownExt(extension) => self
+                .dynamic
+                .iter()
+                .find(|(shown, _)| shown == extension)
+                .map_or(ColorKey::Other, |(_, index)| {
+                    ColorKey::Dynamic(*index)
+                }),
+            _ => ColorKey::Other,
+        }
+    }
+
+    fn label(raw: &RawType) -> String {
+        match raw {
+            RawType::Fixed(kind) => kind.label().to_string(),
+            RawType::UnknownExt(extension) => format!(".{extension}"),
+            RawType::NoType => "其他".to_string(),
+        }
+    }
+
+    fn legend(&self) -> Vec<LegendItem> {
+        let mut items: Vec<LegendItem> = self
+            .fixed
+            .iter()
+            .map(|kind| LegendItem {
+                color: ColorKey::Fixed(*kind),
+                label: kind.label().to_string(),
+            })
+            .collect();
+        items.extend(self.dynamic.iter().map(|(extension, index)| {
+            LegendItem {
+                color: ColorKey::Dynamic(*index),
+                label: format!(".{extension}"),
+            }
+        }));
+        if self.has_other {
+            items.push(LegendItem {
+                color: ColorKey::Other,
+                label: "其他".to_string(),
+            });
+        }
+        items
+    }
+}
+
+/// The file types under the directory on screen, cached until the directory,
+/// the tree or the set of drawn directories changes.
+#[derive(Clone, Debug)]
+struct TypeCache {
+    crumbs: Vec<usize>,
+    tree: usize,
+    scanned_at: i64,
+    wanted: u64,
+    dominant: FxHashMap<Vec<usize>, RawType>,
+    alloc: TypeAlloc,
+    legend: Vec<LegendItem>,
+}
+
+/// A stable fingerprint of the set of drawn directories.
+fn wanted_signature(wanted: &FxHashSet<Vec<usize>>) -> u64 {
+    let mut list: Vec<&Vec<usize>> = wanted.iter().collect();
+    list.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for crumbs in list {
+        crumbs.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The type holding the most bytes in a directory's own subtree.
+fn dominant_of(totals: &FxHashMap<RawType, u64>) -> Option<RawType> {
+    totals
+        .iter()
+        .max_by(|(left_raw, left_bytes), (right_raw, right_bytes)| {
+            left_bytes.cmp(right_bytes).then_with(|| {
+                file_kinds::order_key(right_raw)
+                    .cmp(&file_kinds::order_key(left_raw))
+            })
+        })
+        .map(|(raw, _)| raw.clone())
+}
+
+/// Walk the subtree under the directory on screen once: sum bytes per type
+/// for the legend, and record the dominant type of every drawn directory.
+/// Returns this node's own totals so its parent can add them up.
+fn collect_types(
+    node: &Node,
+    crumbs: &mut Vec<usize>,
+    wanted: &FxHashSet<Vec<usize>>,
+    totals: &mut FxHashMap<RawType, u64>,
+    dominant: &mut FxHashMap<Vec<usize>, RawType>,
+) -> FxHashMap<RawType, u64> {
+    let mut subtree: FxHashMap<RawType, u64> = FxHashMap::default();
+    for (index, child) in node.children.iter().enumerate() {
+        if child.is_dir() {
+            crumbs.push(index);
+            let inside = collect_types(child, crumbs, wanted, totals, dominant);
+            crumbs.pop();
+            for (raw, bytes) in inside {
+                *subtree.entry(raw).or_default() += bytes;
+            }
+        } else {
+            let raw = file_kinds::raw_type(&child.name);
+            let bytes = child.bytes;
+            *subtree.entry(raw.clone()).or_default() += bytes;
+            *totals.entry(raw).or_default() += bytes;
+        }
+    }
+    if wanted.contains(crumbs)
+        && let Some(raw) = dominant_of(&subtree)
+    {
+        dominant.insert(crumbs.clone(), raw);
+    }
+    subtree
 }
 
 /// Everything the app knows and everything it can do.
@@ -399,6 +725,20 @@ pub struct Disktree {
     /// arrow or Tab it is the keyboard selection again.
     pub pointer_active: bool,
     pub view: View,
+    /// Notches already taken toward the selection since it was last reset,
+    /// with the level they were aimed at. Zooming on the tile the reader
+    /// clicked walks the path down to it, one level per notch.
+    drill: Option<(Vec<usize>, u8)>,
+    /// The file or directory a click picked, as a path rather than as crumbs:
+    /// the wheel walks down to it one level per notch, and a path survives
+    /// the renumbering a widening rescan puts the tree through.
+    drill_path: Option<PathBuf>,
+    /// The selection a widening scan should land with, as a path: scrolling
+    /// out of a folder must not swap the highlighted file for the folder
+    /// that was left behind.
+    widen_keep: Option<PathBuf>,
+    /// A middle-button press in flight: a drag pans, a tap marks.
+    pan: Option<Pan>,
     /// The in-flight layout transition, if a level was just entered or left.
     pub transition: Option<LayoutTransition>,
     pub layout_options: LayoutOptions,
@@ -462,6 +802,20 @@ pub struct Disktree {
     pub crumb_menu: Option<CrumbMenu>,
 
     pub color_mode: ColorMode,
+    /// The colour key the legend under the trail lists for this view.
+    pub legend: Vec<LegendItem>,
+    /// The file type clicked in the legend: its tiles brighten and the rest
+    /// step back. `None` shows every type in its base colour.
+    pub legend_focus: Option<ColorKey>,
+    /// Colour key of each drawn tile, for the selection panel's accent strip.
+    pub tile_colors: FxHashMap<Vec<usize>, ColorKey>,
+    /// How each drawn tile's type reads, for the selection panel's「类别」.
+    pub tile_types: FxHashMap<Vec<usize>, String>,
+    /// File types under the directory on screen, with dynamic colour
+    /// assignments; reused until the directory or the tree changes.
+    type_cache: Option<TypeCache>,
+    /// What the tiles, the sibling list and the Tab walk are ordered by.
+    pub sort: Sort,
     /// The largest things worth clearing, recomputed when a scan lands.
     pub insights: Vec<Candidate>,
     /// What git knows about each checkout that has been selected; `None`
@@ -508,6 +862,9 @@ pub struct Disktree {
     pub recent_highlight: usize,
     /// The side panel's width, in rem; dragged from its left edge.
     pub panel_rems: f32,
+    /// Last metadata read for the hovered card, so painting a still pointer
+    /// does not hit the filesystem on every frame.
+    hover_times: RefCell<Option<(PathBuf, FileTimes)>>,
     /// Where the side panel's lists are scrolled to, so the scrollbar beside
     /// them can stay put while the lists change under it.
     pub panel_scroll: ScrollHandle,
@@ -585,6 +942,10 @@ impl Disktree {
             history_hover: None,
             pointer_active: false,
             view: View::default(),
+            drill: None,
+            drill_path: None,
+            widen_keep: None,
+            pan: None,
             transition: None,
             layout_options: LayoutOptions {
                 max_depth: depth.clamp(1, 6),
@@ -628,7 +989,13 @@ impl Disktree {
             show_selection: true,
             focus: cx.focus_handle(),
             crumb_menu: None,
-            color_mode: ColorMode::Kind,
+            color_mode: ColorMode::Type,
+            legend: Vec::new(),
+            legend_focus: None,
+            tile_colors: FxHashMap::default(),
+            tile_types: FxHashMap::default(),
+            type_cache: None,
+            sort: Sort::default(),
             insights: Vec::new(),
             git: FxHashMap::default(),
             git_pending: FxHashSet::default(),
@@ -649,6 +1016,7 @@ impl Disktree {
             recent_last: None,
             recent_highlight: 0,
             panel_rems: PANEL_REMS,
+            hover_times: RefCell::new(None),
             panel_scroll: ScrollHandle::new(),
             help_scroll: ScrollHandle::new(),
             scan_started: None,
@@ -702,6 +1070,36 @@ impl Disktree {
         app.refresh_insights();
         app.select_largest(cx);
         app
+    }
+
+    /// Follow a panel-edge drag. The width is written whenever it changes, so
+    /// the last move is remembered even if the release happens outside the
+    /// window and never reaches a mouse-up handler.
+    pub fn drag_panel_to(&mut self, rems: f32) {
+        let width = clamp_panel_rems(rems);
+        if (width - self.panel_rems).abs() > 1e-4 {
+            self.panel_rems = width;
+            crate::location::save_panel_rems(width);
+        }
+    }
+
+    /// Double-click on the panel handle: back to the narrowest width, saved.
+    pub fn reset_panel_width(&mut self) {
+        self.panel_rems = PANEL_REMS;
+        crate::location::save_panel_rems(self.panel_rems);
+    }
+
+    /// The filesystem attributes of `path`, cached for the last hovered item.
+    pub fn file_times(&self, path: &Path) -> FileTimes {
+        let mut cache = self.hover_times.borrow_mut();
+        if let Some((cached_path, times)) = cache.as_ref()
+            && cached_path == path
+        {
+            return times.clone();
+        }
+        let times = FileTimes::read(path);
+        *cache = Some((path.to_path_buf(), times.clone()));
+        times
     }
 
     /// Scan a different root from scratch. Marks are kept; a mark outside
@@ -764,6 +1162,17 @@ impl Disktree {
         self.scan_started = Some(Instant::now());
         self.scan_elapsed = None;
         self.scan_root.clone_from(&above);
+        self.drill = None;
+        // Only something *inside* the folder being left carries over: the
+        // folder leaves the screen and becomes a tile, and a file highlighted
+        // in it stays the highlight when that tile is entered again.
+        self.widen_keep = self
+            .selected
+            .as_ref()
+            .and_then(|crumbs| self.path_at(crumbs))
+            .filter(|path| path.starts_with(&self.root_path));
+        // The path in hand outlives the rescan: the walk resumes once the
+        // wider tree lands and the path resolves in it again.
         // Widening leaves this directory on screen once the wider tree lands.
         crate::location::save(&above);
         crate::location::remember_recent(&above);
@@ -1145,6 +1554,7 @@ impl Disktree {
         }
         discard(self.tree.take());
         self.crumbs.clear();
+        self.legend_focus = None;
         self.selected = None;
         self.hovered = None;
         self.hovered_merged = None;
@@ -1197,8 +1607,7 @@ impl Disktree {
     /// take the `▾` off the crumbs above it.
     fn refresh_here(&mut self, cx: &mut Context<'_, Self>) {
         let here = self.current_path();
-        // At the scanned root there is nothing above to keep: the plain
-        // rescan is the same walk, and the one a first scan makes too.
+        self.legend_focus = None;
         if self.tree.is_none() || here == self.root_path {
             self.start_scan(cx);
             return;
@@ -1223,6 +1632,7 @@ impl Disktree {
         self.scan_epoch += 1;
         let epoch = self.scan_epoch;
         self.scan_error = None;
+        self.legend_focus = None;
         // Nobody asked for this walk: the status line says what it last
         // settled on, not that a scan is running. Its figures are left as
         // they are until the walk lands, so the line never counts a walk the
@@ -1614,7 +2024,33 @@ impl Disktree {
                         crumbs.first().map(|&top| vec![top])
                     });
                 }
+                // A widening lands on the folder that was left behind, but
+                // what was highlighted inside it stays highlighted: scrolling
+                // out is a change of view, not a change of selection.
+                if let Some(keep) = self.widen_keep.take()
+                    && let Some(crumbs) = self.crumbs_for_path(&keep)
+                {
+                    self.selected = Some(crumbs);
+                    // What was left behind stays in hand: the next notch in
+                    // goes back into it, so out and in are each other's
+                    // inverse instead of following wherever the pointer is.
+                    self.drill_path = Some(keep);
+                }
                 self.keep_selection_valid();
+                // The path a click put in hand outlives the rescan: once it
+                // resolves in the new tree the selection goes back to it, so
+                // the wheel can pick the walk up where it stopped — widening
+                // all the way out to a drive root included.
+                if self.drill_path.is_some() {
+                    let target = self
+                        .drill_path
+                        .clone()
+                        .and_then(|path| self.crumbs_for_path(&path));
+                    if target.is_none() {
+                        self.drill_path = None;
+                    }
+                    self.selected.clone_from(&target);
+                }
                 self.prune_history();
                 self.select_largest(cx);
                 // An automatic reload puts back the folder, the zoom and the
@@ -1785,8 +2221,8 @@ impl Disktree {
         trail
     }
 
-    /// The children of `parent`, largest first, for a sibling menu, and how
-    /// many more there are beyond [`SIBLING_ROWS`].
+    /// The children of `parent` in the current sort order, for a sibling
+    /// menu, and how many more there are beyond [`SIBLING_ROWS`].
     pub fn siblings(&self, parent: &[usize]) -> (Vec<Sibling>, usize) {
         let metric = self.options.metric;
         let Some(node) = self.node_at(parent) else {
@@ -1804,7 +2240,15 @@ impl Disktree {
                 is_dir: child.is_dir(),
             })
             .collect();
-        rows.sort_by_key(|row| std::cmp::Reverse(row.value));
+        // The list takes the reader's sort; the metric only decides what the
+        // figure beside each name means.
+        let sort = self.sort;
+        rows.sort_by(|left, right| {
+            sort.cmp_nodes(
+                &node.children[left.index],
+                &node.children[right.index],
+            )
+        });
         let more = rows.len().saturating_sub(SIBLING_ROWS);
         rows.truncate(SIBLING_ROWS);
         (rows, more)
@@ -2043,7 +2487,7 @@ impl Disktree {
             },
         };
         let from = self.tile_body(&target).map(|rect| self.view.project(rect));
-        self.enter(target, from, cx);
+        self.enter(target, from, false, cx);
     }
 
     /// What the merged tail does when it is acted on: a directory opens
@@ -2056,7 +2500,7 @@ impl Disktree {
         if self.node_at(&target).is_some_and(Node::is_dir) {
             let from =
                 self.tile_body(&target).map(|rect| self.view.project(rect));
-            self.enter(target, from, cx);
+            self.enter(target, from, false, cx);
         } else {
             self.select(Some(target.clone()), cx);
             self.open_target(&target, cx);
@@ -2074,6 +2518,7 @@ impl Disktree {
         &mut self,
         target: Vec<usize>,
         from: Option<Rect>,
+        keep_selection: bool,
         cx: &mut Context<'_, Self>,
     ) {
         if target.len() <= self.crumbs.len()
@@ -2088,8 +2533,31 @@ impl Disktree {
             return;
         }
         self.remember();
-        self.selected = Some(target.clone());
+        // Walking down a path keeps the tile the reader picked selected, so
+        // the next notch still knows where it is heading; every other way in
+        // selects the directory it entered.
+        self.selected = if keep_selection {
+            // The path the click put in hand decides where the walk goes, so
+            // it decides what stays selected: crumbs a rescan renumbered are
+            // not trusted here.
+            self.drill_path
+                .clone()
+                .and_then(|path| self.crumbs_for_path(&path))
+                .filter(|selected| {
+                    selected.starts_with(&target) && *selected != target
+                })
+                .or_else(|| {
+                    self.selected.clone().filter(|selected| {
+                        selected.starts_with(&target) && *selected != target
+                    })
+                })
+                .or_else(|| Some(target.clone()))
+        } else {
+            Some(target.clone())
+        };
         self.crumbs = target;
+        self.legend_focus = None;
+        self.drill = None;
         self.remember_dir();
         self.forget_hover();
         self.cache = None;
@@ -2123,26 +2591,58 @@ impl Disktree {
         })
     }
 
-    /// The deepest drawn directory under a viewport point that has contents
-    /// to show: what zooming at that point is zooming into.
-    fn zoom_target(&mut self, x: f32, y: f32) -> Option<Vec<usize>> {
+    /// The directory one level below the root, on the way to the tile under a
+    /// viewport point: what a notch goes into.
+    ///
+    /// One level, not the deepest one under the pointer: a notch out leaves
+    /// one level, so a notch in has to enter one level, or the two directions
+    /// stop being each other's inverse and the wheel jumps over directories
+    /// the reader never saw.
+    fn step_target(&mut self, x: f32, y: f32) -> Option<Vec<usize>> {
         let hovered = self.tile_at(x, y)?;
-        let root = self.crumbs.len();
-        (root + 1..=hovered.len())
-            .rev()
-            .map(|length| hovered[..length].to_vec())
-            .find(|crumbs| {
-                self.node_at(crumbs).is_some_and(|node| {
-                    node.is_dir() && !node.children.is_empty()
-                }) && self.tile_body(crumbs).is_some()
-            })
+        if hovered.len() <= self.crumbs.len() {
+            return None;
+        }
+        let next = hovered[..=self.crumbs.len()].to_vec();
+        let enterable = self
+            .node_at(&next)
+            .is_some_and(|node| node.is_dir() && !node.children.is_empty());
+        if !enterable {
+            return None;
+        }
+        // It has to be the tile that was pointed at, not a directory that
+        // merely sits on the same path but was never drawn.
+        let drawn = self.layout().is_some_and(|tiles| {
+            tiles.iter().any(|tile| tile.crumbs() == next.as_slice())
+        });
+        drawn.then_some(next)
+    }
+
+    /// The directory one level below the current root on the path to the
+    /// selection: where a zoom notch on the selected tile goes next.
+    ///
+    /// `None` when nothing below the root is selected, when the selection is
+    /// no longer in the tree on screen, or when the next level is a file or an
+    /// empty directory, which have nothing inside to show.
+    fn drill_target(&self) -> Option<Vec<usize>> {
+        let target = self.crumbs_for_path(self.drill_path.as_ref()?)?;
+        if target.len() <= self.crumbs.len()
+            || !target.starts_with(&self.crumbs)
+        {
+            return None;
+        }
+        let next = target[..=self.crumbs.len()].to_vec();
+        let enterable = self
+            .node_at(&next)
+            .is_some_and(|node| node.is_dir() && !node.children.is_empty());
+        enterable.then_some(next)
     }
 
     /// Ascend to the parent directory, keeping the directory we came from in
     /// view so the motion reads as zooming out.
     pub fn ascend(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(parent_crumbs) = self.parent_crumbs() {
-            self.ascend_to(parent_crumbs, cx);
+            self.ascend_to(parent_crumbs, false, cx);
         }
     }
 
@@ -2154,7 +2654,13 @@ impl Disktree {
     /// while the wheel downwards still went in, which read as a bug.
     fn ascend_or_widen(&mut self, cx: &mut Context<'_, Self>) {
         if !self.crumbs.is_empty() {
-            self.ascend(cx);
+            // Backing out of the levels the wheel came down keeps the tile the
+            // reader picked in hand, so scrolling the other way resumes the
+            // walk instead of stranding them where they turned around.
+            let keep = self.drill_path.is_some();
+            if let Some(parent_crumbs) = self.parent_crumbs() {
+                self.ascend_to(parent_crumbs, keep, cx);
+            }
             return;
         }
         if let Some(parent) = self.root_path.parent().map(Path::to_path_buf) {
@@ -2167,7 +2673,12 @@ impl Disktree {
     /// The directory we leave shrinks back into its tile when that tile is
     /// drawn at the new level; from further up it is too small to track, and
     /// the new level simply lands.
-    fn ascend_to(&mut self, ancestor: Vec<usize>, cx: &mut Context<'_, Self>) {
+    fn ascend_to(
+        &mut self,
+        ancestor: Vec<usize>,
+        keep_selection: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.remember();
         // The region we are looking at now, and where it sits in the layout
         // we are going back to.
@@ -2175,9 +2686,25 @@ impl Disktree {
         let child_crumbs = self.crumbs.clone();
         let src = self.view.visible_base(area);
         self.crumbs.clone_from(&ancestor);
+        self.legend_focus = None;
+        self.drill = None;
+        // Walking back out along the path the wheel came down holds on to the
+        // target and to the walk; any other way up selects what is entered.
+        if !keep_selection {
+            self.drill_path = None;
+        }
         self.forget_hover();
         self.cache = None;
-        self.selected = Some(ancestor);
+        self.selected = if keep_selection {
+            self.selected
+                .clone()
+                .filter(|selected| {
+                    selected.starts_with(&ancestor) && *selected != ancestor
+                })
+                .or_else(|| Some(ancestor.clone()))
+        } else {
+            Some(ancestor)
+        };
         self.view = View::IDENTITY;
         self.remember_dir();
         self.transition = self
@@ -2207,6 +2734,9 @@ impl Disktree {
             self.remember();
         }
         self.crumbs.clone_from(&crumbs);
+        self.legend_focus = None;
+        self.drill = None;
+        self.drill_path = None;
         self.selected = Some(crumbs);
         self.forget_hover();
         self.view = View::IDENTITY;
@@ -2316,11 +2846,11 @@ impl Disktree {
         {
             let from =
                 self.tile_body(&target).map(|rect| self.view.project(rect));
-            self.enter(target, from, cx);
+            self.enter(target, from, false, cx);
         } else if target.len() < self.crumbs.len()
             && self.crumbs.starts_with(&target)
         {
-            self.ascend_to(target, cx);
+            self.ascend_to(target, false, cx);
         } else {
             self.go_to(target, cx);
         }
@@ -2343,9 +2873,26 @@ impl Disktree {
         cx: &mut Context<'_, Self>,
     ) {
         self.selected = crumbs;
-        // Any other way of selecting drops what the merged tail stood for.
+        // Any other way of selecting drops what the merged tail stood for,
+        // and starts the walk down to the new selection from the top.
         self.others_pick = None;
+        self.drill = None;
+        self.drill_path = None;
+        self.widen_keep = None;
         cx.notify();
+    }
+
+    /// Select what a click landed on. This is the one way of selecting that
+    /// lets the wheel walk down to the selection: the click says which path
+    /// is in hand, and each notch then goes one level further in.
+    pub fn select_by_click(
+        &mut self,
+        crumbs: Option<Vec<usize>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let path = crumbs.as_deref().and_then(|crumbs| self.path_at(crumbs));
+        self.select(crumbs, cx);
+        self.drill_path = path;
     }
 
     /// Move the selection geometrically, falling back to the parent at an edge.
@@ -2443,8 +2990,9 @@ impl Disktree {
         }
     }
 
-    /// Select the next sibling by rank, which is next-largest by the active
-    /// metric. Scanning a directory for space is exactly this walk.
+    /// Select the next sibling in the current sort order: by default the
+    /// next-largest by the active metric. Scanning a directory for space is
+    /// exactly this walk.
     pub fn cycle_sibling(&mut self, step: isize, cx: &mut Context<'_, Self>) {
         self.pointer_active = false;
         let siblings = self.ranked_siblings();
@@ -2481,7 +3029,13 @@ impl Disktree {
         let Some(node) = self.node_at(&parent) else {
             return Vec::new();
         };
-        (0..node.children.len())
+        let sort = self.sort;
+        let mut indices: Vec<usize> = (0..node.children.len()).collect();
+        indices.sort_by(|&left, &right| {
+            sort.cmp_nodes(&node.children[left], &node.children[right])
+        });
+        indices
+            .into_iter()
             .map(|index| {
                 let mut crumbs = parent.clone();
                 crumbs.push(index);
@@ -2624,31 +3178,93 @@ impl Disktree {
         }
 
         let Some(tiles) = self.layout().map(<[Tile]>::to_vec) else {
+            self.legend = if self.color_mode == ColorMode::Age {
+                Self::age_legend()
+            } else {
+                Vec::new()
+            };
+            self.legend_focus = None;
+            self.tile_colors.clear();
+            self.tile_types.clear();
             return Mosaic {
                 view,
                 ..Mosaic::default()
             };
         };
 
-        // Hue comes from the node's kind; lightness from its depth in this
-        // view, so the first level always reads as the first level.
-        let age = self.color_mode == ColorMode::Age;
+        let mode = self.color_mode;
+        if mode == ColorMode::Type {
+            let mut wanted: FxHashSet<Vec<usize>> = FxHashSet::default();
+            for tile in &tiles {
+                if let TileKind::Node { crumbs } = &tile.kind
+                    && self.node_at(crumbs).is_some_and(Node::is_dir)
+                {
+                    wanted.insert(crumbs.clone());
+                }
+            }
+            self.ensure_type_cache(&wanted);
+        }
+
+        let legend = match mode {
+            ColorMode::Type => self
+                .type_cache
+                .as_ref()
+                .map(|cache| cache.legend.clone())
+                .unwrap_or_default(),
+            ColorMode::Age => Self::age_legend(),
+        };
+        // A focus only means something in the type view, and only for a type
+        // the legend still lists after this directory or scan changed.
+        let focus = self.legend_focus.filter(|key| {
+            mode == ColorMode::Type
+                && legend.iter().any(|item| item.color == *key)
+        });
+        self.legend_focus = focus;
         let now = self.scanned_at;
         let mut decorations = Vec::with_capacity(tiles.len());
         let mut labels = Vec::new();
+        let viewport = self.treemap_size.get();
+        let viewport_w = viewport.width.as_f32();
+        let viewport_h = viewport.height.as_f32();
+        let mut tile_colors: FxHashMap<Vec<usize>, ColorKey> =
+            FxHashMap::default();
+        let mut tile_types: FxHashMap<Vec<usize>, String> =
+            FxHashMap::default();
         for tile in &tiles {
             let crumbs = tile.crumbs();
             let node = match &tile.kind {
                 TileKind::Node { crumbs } => self.node_at(crumbs),
                 TileKind::Others { .. } => None,
             };
-            let category = node.map_or_else(Default::default, |n| n.category);
-            let age_bucket = (age && node.is_some_and(|n| n.modified > 0))
-                .then(|| {
-                    let days =
-                        (now - node.map_or(now, |n| n.modified)) / 86_400;
-                    crate::palette::age_bucket(days)
-                });
+            let (color, type_label) = match mode {
+                ColorMode::Type => self.type_color_and_label(crumbs, node),
+                ColorMode::Age => {
+                    let bucket = match node {
+                        Some(n) if n.modified > 0 => palette::age_bucket(
+                            now.saturating_sub(n.modified) / 60,
+                        )
+                            as u8,
+                        _ => (ColorKey::AGE_BUCKETS - 1) as u8,
+                    };
+                    let label = match node {
+                        Some(n) if n.is_dir() => "文件夹".to_string(),
+                        Some(n) => file_kinds::describe(&n.name),
+                        None => "其他".to_string(),
+                    };
+                    (ColorKey::Age(bucket), label)
+                }
+            };
+            let tone = match mode {
+                ColorMode::Type => match focus {
+                    Some(key) if key == color => Tone::Vivid,
+                    Some(_) => Tone::Deep,
+                    None => Tone::Normal,
+                },
+                ColorMode::Age => color.tone(),
+            };
+            let legend_dim = focus.is_some_and(|key| key != color);
+            tile_colors.insert(crumbs.to_vec(), color);
+            tile_types.insert(crumbs.to_vec(), type_label);
             let filtered = match self.matches.as_deref().map(|m| m.keep(crumbs))
             {
                 None | Some(Some(Keep::Whole)) => Filtered::Shown,
@@ -2671,8 +3287,8 @@ impl Disktree {
             decorations.push(TileDeco {
                 rect: self.animated_rect(tile.rect),
                 depth: tile.depth,
-                category,
-                age_bucket,
+                color,
+                tone,
                 reclaimable: node.is_some_and(|n| n.reclaim.is_some()),
                 filtered,
                 unreadable: node.is_some_and(|n| n.read_error),
@@ -2683,8 +3299,10 @@ impl Disktree {
                     || selected.as_deref() == Some(crumbs),
             });
 
-            // Labels are chosen in screen space: zooming in makes room for more
-            // of them, which is the point of zooming in.
+            // Labels are chosen in screen space: zooming in makes room for
+            // more of them, which is the point of zooming in. Their type
+            // stops growing at the label zoom cap, so extra zoom reveals
+            // more text and more tiles.
             let drawn = self.animated_rect(tile.rect);
             let screen = view.project(
                 tile.header
@@ -2693,6 +3311,12 @@ impl Disktree {
             if screen.w < LABEL_MIN_W_REMS * self.rem
                 || screen.h < LABEL_MIN_H_REMS * self.rem
             {
+                continue;
+            }
+            // Only labels that can land on screen compete for the per-frame
+            // shaping budget: a zoomed-in view of a deep branch must not be
+            // crowded out by bigger tiles panned out of sight.
+            if !label_visible(screen, viewport_w, viewport_h) {
                 continue;
             }
             match &tile.kind {
@@ -2707,7 +3331,7 @@ impl Disktree {
                             .header
                             .map(|header| self.animated_rect(header)),
                         depth: tile.depth,
-                        dim: filtered == Filtered::Out,
+                        dim: filtered == Filtered::Out || legend_dim,
                         marked: is_marked || is_covered,
                         size_text: crate::widgets::short_value(node, metric),
                     });
@@ -2717,7 +3341,7 @@ impl Disktree {
                     rect: self.animated_rect(tile.rect),
                     header: None,
                     depth: tile.depth,
-                    dim: self.matches.is_some(),
+                    dim: self.matches.is_some() || legend_dim,
                     marked: false,
                     size_text: String::new(),
                 }),
@@ -2725,17 +3349,111 @@ impl Disktree {
         }
 
         labels.sort_by(|left, right| {
-            let left_area = left.rect.w * left.rect.h;
-            let right_area = right.rect.w * right.rect.h;
+            // Rank by what is actually drawn: a directory's band is a sliver
+            // of its tile, so using the whole rectangle lets every ancestor
+            // crowd out the files inside it.
+            let left_rect = label_region(left);
+            let right_rect = label_region(right);
+            let left_area = left_rect.w * left_rect.h;
+            let right_area = right_rect.w * right_rect.h;
             right_area.total_cmp(&left_area)
         });
         labels.truncate(MAX_LABELS);
+
+        self.tile_colors = tile_colors;
+        self.tile_types = tile_types;
+        self.legend = legend;
 
         Mosaic {
             tiles: decorations,
             labels,
             view,
         }
+    }
+
+    /// The age buckets, newest first.
+    fn age_legend() -> Vec<LegendItem> {
+        palette::AGE_BUCKETS
+            .iter()
+            .enumerate()
+            .map(|(bucket, (_, label))| LegendItem {
+                color: ColorKey::Age(bucket as u8),
+                label: (*label).to_string(),
+            })
+            .collect()
+    }
+
+    /// The colour and type label of a drawn tile in the file-type view.
+    fn type_color_and_label(
+        &self,
+        crumbs: &[usize],
+        node: Option<&Node>,
+    ) -> (ColorKey, String) {
+        let Some(node) = node else {
+            return (ColorKey::Other, "其他".to_string());
+        };
+        if node.is_dir() {
+            let Some(cache) = &self.type_cache else {
+                return (ColorKey::Other, "文件夹".to_string());
+            };
+            return match cache.dominant.get(crumbs) {
+                Some(raw) => (cache.alloc.resolve(raw), TypeAlloc::label(raw)),
+                None => (ColorKey::Other, "文件夹".to_string()),
+            };
+        }
+        let raw = file_kinds::raw_type(&node.name);
+        if let Some(cache) = &self.type_cache {
+            (cache.alloc.resolve(&raw), TypeAlloc::label(&raw))
+        } else {
+            let color = match raw {
+                RawType::Fixed(kind) => ColorKey::Fixed(kind),
+                _ => ColorKey::Other,
+            };
+            (color, file_kinds::describe(&node.name))
+        }
+    }
+
+    /// Sum the types under the directory on screen, and record the dominant
+    /// type of each drawn directory, unless the cache is still good.
+    fn ensure_type_cache(&mut self, wanted: &FxHashSet<Vec<usize>>) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let tree_id = Arc::as_ptr(&tree) as usize;
+        let signature = wanted_signature(wanted);
+        if let Some(cache) = &self.type_cache
+            && cache.crumbs == self.crumbs
+            && cache.tree == tree_id
+            && cache.scanned_at == self.scanned_at
+            && cache.wanted == signature
+        {
+            return;
+        }
+        let Some(root) = tree.resolve(&self.crumbs) else {
+            return;
+        };
+        let mut totals: FxHashMap<RawType, u64> = FxHashMap::default();
+        let mut dominant: FxHashMap<Vec<usize>, RawType> = FxHashMap::default();
+        let mut crumbs = self.crumbs.clone();
+        collect_types(root, &mut crumbs, wanted, &mut totals, &mut dominant);
+        let mut totals: Vec<(RawType, u64)> = totals.into_iter().collect();
+        totals.sort_by(|(left_raw, left_bytes), (right_raw, right_bytes)| {
+            right_bytes.cmp(left_bytes).then_with(|| {
+                file_kinds::order_key(left_raw)
+                    .cmp(&file_kinds::order_key(right_raw))
+            })
+        });
+        let alloc = TypeAlloc::from_totals(&totals);
+        let legend = alloc.legend();
+        self.type_cache = Some(TypeCache {
+            crumbs: self.crumbs.clone(),
+            tree: tree_id,
+            scanned_at: self.scanned_at,
+            wanted: signature,
+            dominant,
+            alloc,
+            legend,
+        });
     }
 
     /// Crumbs for an absolute path, if the tree still contains it.
@@ -2784,6 +3502,7 @@ impl Disktree {
             height: area.height.as_f32().round(),
             options: self.layout_options.clone(),
             filter: self.filter_epoch,
+            sort: self.sort,
         };
         if key.width < 1.0 || key.height < 1.0 {
             return None;
@@ -2795,13 +3514,14 @@ impl Disktree {
             let rect = Rect::new(0.0, 0.0, key.width, key.height);
             let filter =
                 self.matches.as_deref().filter(|_| self.filter_applied);
-            let tiles = layout_filtered(
+            let tiles = layout_ordered(
                 node,
                 &key.crumbs,
                 rect,
                 self.options.metric,
                 &key.options,
                 filter,
+                layout_order(self.sort),
             );
             self.cache = Some(LayoutCache { key, tiles });
         }
@@ -2871,6 +3591,13 @@ impl Disktree {
     ) {
         let area = self.treemap_size.get();
 
+        // Zooming out lets go of whatever was in hand on the way in.
+        if factor < 1.0 {
+            // Backing off the zoom only loses the notch count: the path the
+            // reader clicked is still in hand, so zooming back in resumes it.
+            self.drill = None;
+        }
+
         // At the bottom of the zoom, zooming out goes up a level.
         if factor < 1.0 && self.view.scale <= View::MIN_SCALE + f32::EPSILON {
             if descend {
@@ -2879,25 +3606,52 @@ impl Disktree {
             return;
         }
 
+        // On the tile the reader clicked, zooming walks the path down to it,
+        // one level per notch — click a deep tile, scroll, arrive — instead of
+        // magnifying that small tile first and only then going inside.
+        if descend
+            && factor > 1.0
+            && let Some(target) = self.drill_target()
+        {
+            let steps = match self.drill.take() {
+                Some((hint, steps)) if hint == target => {
+                    steps.saturating_add(1)
+                }
+                _ => 1,
+            };
+            if steps >= View::DRILL_NOTCHES {
+                let from =
+                    self.tile_body(&target).map(|rect| self.view.project(rect));
+                self.enter(target, from, true, cx);
+                return;
+            }
+            self.drill = Some((target, steps));
+        }
+
         // One directory decides both how far the wheel magnifies and where it
         // then goes: the deepest one under the pointer. At the ceiling its
         // contents fill the view, so going inside continues the same motion.
         let target = if descend {
-            self.zoom_target(x, y)
+            self.step_target(x, y)
         } else {
             None
         };
         let body = target.as_ref().and_then(|crumbs| self.tile_body(crumbs));
-        let ceiling = body
-            .map_or(View::MAX_SCALE, |rect| View::fit_scale(rect, area))
-            .clamp(View::MIN_SCALE, View::MAX_SCALE);
+        let ceiling = match body {
+            Some(rect) => (View::fit_scale(rect, area) * View::DESCEND_FILL)
+                .clamp(View::MIN_SCALE, View::DESCEND_CAP),
+            None => View::MAX_SCALE,
+        };
 
         if factor > 1.0
             && self.view.scale >= ceiling - f32::EPSILON
             && let Some(target) = target
         {
             let from = body.map(|rect| self.view.project(rect));
-            self.enter(target, from, cx);
+            // Going in is a change of view too: a file highlighted inside the
+            // directory stays highlighted, the way it does when walking down
+            // a clicked path.
+            self.enter(target, from, true, cx);
             return;
         }
 
@@ -2917,6 +3671,7 @@ impl Disktree {
             .clamp(1, 6) as u32;
         self.layout_options.max_depth = depth;
         self.cache = None;
+        self.legend_focus = None;
         cx.notify();
     }
 
@@ -2948,27 +3703,79 @@ impl Disktree {
         cx.notify();
     }
 
-    /// The Size | Files | Age choice: what areas measure, and what colour
-    /// says. Age keeps areas by size, since age has no area of its own.
+    /// The Name | Size | Files | Age choice: how children are ordered (in the
+    /// mosaic, the sibling list and the Tab walk), what areas measure, and
+    /// what colour says. Size sizes tiles by bytes and Files by file count;
+    /// Name and Age are not sizes, so their tiles share the area equally and
+    /// the order alone places them — equal tiles stay big enough to read.
+    /// Name and Size colour by file type, Files by file type, Age by age.
+    /// Picking a segment takes its usual end: Name A to Z, the rest largest,
+    /// most or newest first.
     pub fn set_mode(&mut self, index: usize, cx: &mut Context<'_, Self>) {
-        let (metric, color) = match index {
-            1 => (Metric::Files, ColorMode::Kind),
-            2 => (Metric::Bytes, ColorMode::Age),
-            _ => (Metric::Bytes, ColorMode::Kind),
+        let (metric, color, key, desc) = match index {
+            2 => (Metric::Files, ColorMode::Type, SortKey::Files, true),
+            3 => (Metric::Bytes, ColorMode::Age, SortKey::Modified, true),
+            0 => (Metric::Bytes, ColorMode::Type, SortKey::Name, false),
+            _ => (Metric::Bytes, ColorMode::Type, SortKey::Bytes, true),
         };
         self.color_mode = color;
+        self.legend_focus = None;
+        self.sort = Sort { key, desc };
         if self.options.metric != metric {
             self.toggle_metric(cx);
         }
+        self.cache = None;
         cx.notify();
     }
 
-    /// The Size | Files | Age choice currently on.
+    /// Click a legend entry: focus that type, or restore every type when the
+    /// focused entry is clicked again.
+    pub fn toggle_legend_focus(
+        &mut self,
+        key: ColorKey,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.color_mode != ColorMode::Type
+            || !self.legend.iter().any(|item| item.color == key)
+        {
+            return;
+        }
+        self.legend_focus = if self.legend_focus == Some(key) {
+            None
+        } else {
+            Some(key)
+        };
+        cx.notify();
+    }
+
+    /// Click outside the mosaic or its legend: drop the focused type.
+    pub fn clear_legend_focus(&mut self, cx: &mut Context<'_, Self>) {
+        if self.legend_focus.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The Name | Size | Files | Age segment currently on.
     pub const fn mode_index(&self) -> usize {
+        if matches!(self.sort.key, SortKey::Name) {
+            return 0;
+        }
         match (self.color_mode, self.options.metric) {
-            (ColorMode::Age, _) => 2,
-            (ColorMode::Kind, Metric::Files) => 1,
-            (ColorMode::Kind, Metric::Bytes) => 0,
+            (ColorMode::Age, _) => 3,
+            (ColorMode::Type, Metric::Bytes) => 1,
+            (ColorMode::Type, Metric::Files) => 2,
+        }
+    }
+
+    /// A click on the Name | Size | Files | Age control: another segment
+    /// takes its usual end, the segment already on turns round.
+    pub fn pick_sort(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if index == self.mode_index() {
+            self.sort.desc = !self.sort.desc;
+            self.legend_focus = None;
+            cx.notify();
+        } else {
+            self.set_mode(index, cx);
         }
     }
 
@@ -3612,7 +4419,10 @@ impl Disktree {
             "escape" if self.scan.is_some() => self.cancel_scan(cx),
             "escape" => {
                 if self.selected.is_some() {
-                    self.selected = None;
+                    // Dropping the highlight drops the path in hand with it,
+                    // or the wheel would keep walking to a tile that is no
+                    // longer selected.
+                    self.select(None, cx);
                 } else {
                     self.ascend(cx);
                 }
@@ -3654,7 +4464,10 @@ impl Disktree {
             }
             "0" => self.reset_view(cx),
             "t" if !control => {
-                self.set_mode((self.mode_index() + 1) % 3, cx);
+                self.pick_sort(
+                    (self.mode_index() + 1) % SortKey::ALL.len(),
+                    cx,
+                );
             }
             "r" if !control && shift => self.start_scan(cx),
             "r" if !control => self.rescan_here(cx),
@@ -3723,6 +4536,11 @@ impl Disktree {
         event: &MouseMoveEvent,
         cx: &mut Context<'_, Self>,
     ) {
+        // A middle-button drag pans, and while one is running nothing is
+        // hovered: the mosaic under the pointer is moving, not being read.
+        if self.pan_move(event, cx) {
+            return;
+        }
         // A dialog owns the pointer: the mosaic behind it is out of reach, so
         // nothing is hovered while one is open and the side panel keeps
         // showing the selection instead of whatever the pointer passes over.
@@ -3821,7 +4639,7 @@ impl Disktree {
                 if let Some((_, first)) = self.tile_under(x, y)
                     && let Some(first) = first
                 {
-                    self.select(Some(first.clone()), cx);
+                    self.select_by_click(Some(first.clone()), cx);
                     self.others_pick = Some(first);
                     return;
                 }
@@ -3835,12 +4653,23 @@ impl Disktree {
                     self.descend(cx);
                     return;
                 }
-                self.select(crumbs, cx);
+                if crumbs.is_none() {
+                    // Empty mosaic ground, outside every tile: a second way
+                    // to drop a focused legend type besides clicking it again.
+                    self.clear_legend_focus(cx);
+                }
+                self.select_by_click(crumbs, cx);
             }
             MouseButton::Middle => {
-                if let Some(crumbs) = crumbs {
-                    self.toggle_mark(&crumbs, cx);
-                }
+                // Held down this pans; released without travelling it marks,
+                // which is what a middle click has always done here. Which of
+                // the two it was is settled in `on_mouse_up`.
+                self.pan = Some(Pan {
+                    start: event.position,
+                    origin_x: self.view.origin_x,
+                    origin_y: self.view.origin_y,
+                    moved: false,
+                });
             }
             // What `o` does, for the tile under the pointer: select it, then
             // show it in Finder, File Explorer or the file manager.
@@ -3868,6 +4697,62 @@ impl Disktree {
         }
     }
 
+    /// Update an in-flight middle-button drag. Returns whether the move was
+    /// part of one, in which case the mosaic is not hovered.
+    fn pan_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(pan) = self.pan else {
+            return false;
+        };
+        // A release outside the mosaic never reaches `on_mouse_up`; the next
+        // move without the button down ends the drag here instead, so a stale
+        // press cannot pan on its own.
+        if event.pressed_button != Some(MouseButton::Middle) {
+            self.pan = None;
+            return false;
+        }
+        let dx = (event.position.x - pan.start.x).as_f32();
+        let dy = (event.position.y - pan.start.y).as_f32();
+        if !pan.moved && dx.hypot(dy) < PAN_SLOP {
+            return true;
+        }
+        let scale = self.view.scale.max(View::MIN_SCALE);
+        self.view.origin_x = pan.origin_x - dx / scale;
+        self.view.origin_y = pan.origin_y - dy / scale;
+        self.view = self.view.clamped(self.treemap_size.get());
+        self.pan = Some(Pan { moved: true, ..pan });
+        cx.notify();
+        true
+    }
+
+    /// Release in the mosaic: a middle button that never travelled marks the
+    /// tile it went down on, the way a middle click always has; one that
+    /// panned is already finished and does nothing more.
+    pub fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if event.button != MouseButton::Middle {
+            return;
+        }
+        let Some(pan) = self.pan.take() else {
+            return;
+        };
+        if pan.moved {
+            return;
+        }
+        let origin = self.treemap_origin.get();
+        let x = (event.position.x - origin.x).as_f32();
+        let y = (event.position.y - origin.y).as_f32();
+        if let Some(crumbs) = self.tile_at(x, y) {
+            self.toggle_mark(&crumbs, cx);
+        }
+    }
+
     pub fn on_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
@@ -3890,8 +4775,36 @@ impl Disktree {
             cx.notify();
             return;
         }
-        let factor = if lines > 0.0 { 1.15 } else { 1.0 / 1.15 };
-        self.zoom_at(x, y, factor, true, cx);
+        // Ctrl turns a notch into a level: in one directory, or out one. The
+        // plain wheel only magnifies, so the view stays under the reader's
+        // hand and the walk out and in has a key of its own.
+        if event.modifiers.control {
+            if lines > 0.0 {
+                self.step_in(x, y, cx);
+            } else {
+                self.step_out(cx);
+            }
+            return;
+        }
+        // One notch is the same step the keyboard's `+` and `-` take, so the
+        // wheel and the keys agree on how far a step goes.
+        let factor = if lines > 0.0 { 1.25 } else { 1.0 / 1.25 };
+        self.zoom_at(x, y, factor, false, cx);
+    }
+
+    /// One level out, the way ctrl and the wheel send a notch.
+    pub fn step_out(&mut self, cx: &mut Context<'_, Self>) {
+        self.ascend_or_widen(cx);
+    }
+
+    /// One level in, the way ctrl and the wheel send a notch: into the
+    /// directory under the pointer. The selection does not steer the wheel.
+    pub fn step_in(&mut self, x: f32, y: f32, cx: &mut Context<'_, Self>) {
+        let Some(target) = self.step_target(x, y) else {
+            return;
+        };
+        let from = self.tile_body(&target).map(|rect| self.view.project(rect));
+        self.enter(target, from, true, cx);
     }
 
     /// Advance the layout transition, if one is running.
@@ -3999,6 +4912,24 @@ pub struct Label {
     pub dim: bool,
     pub marked: bool,
     pub size_text: String,
+}
+
+/// The part of a tile a label actually occupies: its band when it has one,
+/// otherwise the tile itself.
+fn label_region(label: &Label) -> Rect {
+    label.header.unwrap_or(label.rect)
+}
+
+/// Whether a projected label rectangle can touch the treemap viewport. A
+/// zero-sized viewport means the first frame has not been measured yet; keep
+/// everything until then.
+fn label_visible(screen: Rect, viewport_w: f32, viewport_h: f32) -> bool {
+    viewport_w <= 0.0
+        || viewport_h <= 0.0
+        || (screen.x + screen.w > 0.0
+            && screen.x < viewport_w
+            && screen.y + screen.h > 0.0
+            && screen.y < viewport_h)
 }
 
 /// How many labels one frame will shape.
@@ -4400,6 +5331,54 @@ mod tests {
         assert!(
             origin.x > 100.0 && origin.x < 300.0,
             "and where the child was: {origin:?}"
+        );
+    }
+
+    #[test]
+    fn labels_rank_by_what_is_drawn_and_drop_offscreen_ones() {
+        let dir = Label {
+            text: "目录".into(),
+            rect: Rect::new(0.0, 0.0, 1_000.0, 1_000.0),
+            header: Some(Rect::new(0.0, 0.0, 200.0, 20.0)),
+            depth: 0,
+            dim: false,
+            marked: false,
+            size_text: "1 MiB".into(),
+        };
+        let file = Label {
+            text: "文件.txt".into(),
+            rect: Rect::new(0.0, 0.0, 80.0, 60.0),
+            header: None,
+            depth: 3,
+            dim: false,
+            marked: false,
+            size_text: "10 KiB".into(),
+        };
+        let dir_region = label_region(&dir);
+        let file_region = label_region(&file);
+        assert!(
+            file_region.w * file_region.h > dir_region.w * dir_region.h,
+            "a file's whole tile outranks a directory's thin band"
+        );
+
+        assert!(label_visible(
+            Rect::new(-40.0, 0.0, 80.0, 20.0),
+            800.0,
+            600.0
+        ));
+        assert!(!label_visible(
+            Rect::new(820.0, 0.0, 80.0, 20.0),
+            800.0,
+            600.0
+        ));
+        assert!(!label_visible(
+            Rect::new(0.0, 620.0, 80.0, 20.0),
+            800.0,
+            600.0
+        ));
+        assert!(
+            label_visible(Rect::new(0.0, 0.0, 80.0, 20.0), 0.0, 0.0),
+            "an unmeasured first frame keeps every label"
         );
     }
 

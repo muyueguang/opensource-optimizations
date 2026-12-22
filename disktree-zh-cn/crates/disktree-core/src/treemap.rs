@@ -114,6 +114,75 @@ impl Tile {
 /// stops growing and the room goes to the tiles that can be read and hit.
 const OTHERS_SHARE: f64 = 0.25;
 
+/// The order children are laid out in, within every level.
+///
+/// [`Order::AreaDesc`] is the historic squarified order; the others let the
+/// reader's sort decide which tile is placed where. Areas follow the layout
+/// metric, except under the name and time orders: a name or a time has no
+/// size of its own to draw by, so there every entry takes an equal share and
+/// the order alone decides where it sits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Order {
+    /// Largest first by the layout metric.
+    #[default]
+    AreaDesc,
+    /// Smallest first by the layout metric.
+    AreaAsc,
+    /// Name, ascending, case-insensitive.
+    NameAsc,
+    /// Name, descending.
+    NameDesc,
+    /// Newest write time first.
+    ModifiedNewest,
+    /// Oldest write time first.
+    ModifiedOldest,
+}
+
+impl Order {
+    /// Whether every entry takes the same share of the level's area, rather
+    /// than one set by the layout metric — true for the name and time
+    /// orders, whose field is not a size. Equal tiles stay big enough to
+    /// show their labels; the order decides only where each one sits.
+    pub const fn equal_areas(self) -> bool {
+        matches!(
+            self,
+            Self::NameAsc
+                | Self::NameDesc
+                | Self::ModifiedNewest
+                | Self::ModifiedOldest
+        )
+    }
+}
+
+/// Names compared case-insensitively, without allocating a lowercased copy
+/// per comparison; an exact-case compare breaks the tie.
+fn cmp_names(left: &str, right: &str) -> std::cmp::Ordering {
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(right.chars().flat_map(char::to_lowercase))
+        .then_with(|| left.cmp(right))
+}
+
+/// Order two children of the same directory under `order`; ties fall back to
+/// the name so the layout is the same from one frame to the next.
+fn compare_children(
+    order: Order,
+    left: &Node,
+    right: &Node,
+    left_value: f64,
+    right_value: f64,
+) -> std::cmp::Ordering {
+    let primary = match order {
+        Order::AreaDesc => right_value.total_cmp(&left_value),
+        Order::AreaAsc => left_value.total_cmp(&right_value),
+        Order::NameAsc => cmp_names(&left.name, &right.name),
+        Order::NameDesc => cmp_names(&right.name, &left.name),
+        Order::ModifiedNewest => right.modified.cmp(&left.modified),
+        Order::ModifiedOldest => left.modified.cmp(&right.modified),
+    };
+    primary.then_with(|| left.name.cmp(&right.name))
+}
+
 /// How much of the tree to draw, and how finely.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutOptions {
@@ -176,12 +245,35 @@ pub fn layout_filtered(
     options: &LayoutOptions,
     filter: Option<&Matches>,
 ) -> Vec<Tile> {
+    layout_ordered(
+        root,
+        root_crumbs,
+        area,
+        metric,
+        options,
+        filter,
+        Order::default(),
+    )
+}
+
+/// [`layout_filtered`] with the order children are placed in chosen by the
+/// caller. [`Order::AreaDesc`] gives exactly what [`layout_filtered`] does.
+pub fn layout_ordered(
+    root: &Node,
+    root_crumbs: &[usize],
+    area: Rect,
+    metric: Metric,
+    options: &LayoutOptions,
+    filter: Option<&Matches>,
+    order: Order,
+) -> Vec<Tile> {
     let mut tiles = Vec::new();
     let mut crumbs = root_crumbs.to_vec();
     let place = Placement {
         metric,
         options,
         filter,
+        order,
     };
     place_children(root, area, &place, 0, &mut crumbs, &mut tiles);
     tiles
@@ -194,6 +286,8 @@ struct Placement<'a> {
     /// Set while the level being placed is inside a filtered region; a
     /// match clears it for everything beneath.
     filter: Option<&'a Matches>,
+    /// The order children are placed in at every level.
+    order: Order,
 }
 
 fn place_children(
@@ -209,8 +303,9 @@ fn place_children(
         return;
     }
 
-    // Rank by importance ourselves: the tree is already sorted, but a metric
-    // switch or a hand-built tree must not produce a bad layout.
+    // Rank by the chosen order ourselves: the tree is already sorted by
+    // metric, but a metric switch, a hand-built tree, or another order must
+    // not produce a bad layout.
     let mut ranked: Vec<(usize, f64)> = node
         .children
         .iter()
@@ -225,14 +320,30 @@ fn place_children(
                     Matches::value(keep?, child, metric)
                 }
             };
-            Some((index, value as f64))
+            // Name and time are not sizes: under those orders every entry
+            // gets the same weight, so no tile is squeezed to a sliver that
+            // cannot show its label, and the order alone decides placement.
+            let weight = if place.order.equal_areas() {
+                1.0
+            } else {
+                value as f64
+            };
+            Some((index, weight))
         })
         .filter(|(_, value)| *value > 0.0)
         .collect();
     if ranked.is_empty() {
         return;
     }
-    ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+    ranked.sort_by(|(left, left_value), (right, right_value)| {
+        compare_children(
+            place.order,
+            &node.children[*left],
+            &node.children[*right],
+            *left_value,
+            *right_value,
+        )
+    });
 
     let kept = ranked.len().min(options.max_children);
     let mut values: Vec<f64> =
@@ -256,7 +367,8 @@ fn place_children(
         sources.push(None);
     }
 
-    for (slot, raw) in squarify(&values, area).iter().enumerate() {
+    let laid_out = squarify_in(&values, area, place.order != Order::AreaDesc);
+    for (slot, raw) in laid_out.iter().enumerate() {
         let rect = raw.inset(if depth == 0 {
             options.padding_outer
         } else {
@@ -345,6 +457,13 @@ fn header_band(
 ///
 /// Returned in the order of `values`, not in layout order.
 pub fn squarify(values: &[f64], area: Rect) -> Vec<Rect> {
+    squarify_in(values, area, false)
+}
+
+/// [`squarify`] with `keep_order`: when true the values are laid out in the
+/// order given instead of largest first. Either way `rects[i]` is the rect
+/// for `values[i]`.
+fn squarify_in(values: &[f64], area: Rect, keep_order: bool) -> Vec<Rect> {
     let mut rects = vec![Rect::default(); values.len()];
     let total: f64 = values.iter().filter(|value| **value > 0.0).sum();
     if total <= 0.0 || area.w <= 0.0 || area.h <= 0.0 {
@@ -353,7 +472,9 @@ pub fn squarify(values: &[f64], area: Rect) -> Vec<Rect> {
 
     let mut order: Vec<usize> =
         (0..values.len()).filter(|i| values[*i] > 0.0).collect();
-    order.sort_by(|left, right| values[*right].total_cmp(&values[*left]));
+    if !keep_order {
+        order.sort_by(|left, right| values[*right].total_cmp(&values[*left]));
+    }
 
     let scale = f64::from(area.w) * f64::from(area.h) / total;
     let areas: Vec<f64> =
@@ -815,5 +936,169 @@ mod tests {
         };
         let ratio = area_of("src") / area_of("unit_test.txt");
         assert!((ratio - 3.0).abs() < 0.05, "ratio {ratio}");
+    }
+
+    /// The order moves tiles around; it never changes a tile's area, and the
+    /// default order is still the largest first, exactly as before.
+    #[test]
+    fn the_order_decides_where_a_tile_sits_and_what_area_it_gets() {
+        let root = dir(
+            "root",
+            vec![
+                file("delta.bin", 400),
+                file("alpha.bin", 100),
+                file("charlie.bin", 300),
+                file("bravo.bin", 200),
+            ],
+        );
+        let bounds = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let options = LayoutOptions {
+            padding: 0.0,
+            padding_outer: 0.0,
+            ..LayoutOptions::default()
+        };
+        let laid_out = |order: Order| {
+            layout_ordered(
+                &root,
+                &[],
+                bounds,
+                Metric::Bytes,
+                &options,
+                None,
+                order,
+            )
+        };
+        let names = |order: Order| -> Vec<String> {
+            laid_out(order)
+                .iter()
+                .filter_map(|tile| root.resolve(tile.crumbs()))
+                .map(|node| node.name.to_string())
+                .collect()
+        };
+        assert_eq!(
+            names(Order::AreaDesc),
+            ["delta.bin", "charlie.bin", "bravo.bin", "alpha.bin"]
+        );
+        assert_eq!(
+            names(Order::AreaAsc),
+            ["alpha.bin", "bravo.bin", "charlie.bin", "delta.bin"]
+        );
+        assert_eq!(
+            names(Order::NameAsc),
+            ["alpha.bin", "bravo.bin", "charlie.bin", "delta.bin"]
+        );
+        assert_eq!(
+            names(Order::NameDesc),
+            ["delta.bin", "charlie.bin", "bravo.bin", "alpha.bin"]
+        );
+
+        // The first tile laid down owns the top-left corner, whichever order
+        // put it there. The area orders keep each tile's share by bytes.
+        let area_of = |tiles: &[Tile], name: &str| {
+            tiles
+                .iter()
+                .find(|tile| {
+                    root.resolve(tile.crumbs())
+                        .is_some_and(|node| &*node.name == name)
+                })
+                .map(|tile| tile.rect.area())
+                .expect("drawn")
+        };
+        let tiles = laid_out(Order::AreaDesc);
+        let first = tiles.first().expect("tiles");
+        assert_eq!((first.rect.x, first.rect.y), (0.0, 0.0));
+        assert_eq!(
+            &*root.resolve(first.crumbs()).expect("node").name,
+            "delta.bin"
+        );
+        let ratio = area_of(&tiles, "delta.bin") / area_of(&tiles, "alpha.bin");
+        assert!((ratio - 4.0).abs() < 0.05, "ratio {ratio}");
+
+        // A name is not a size: under the name order every tile takes the
+        // same share, whatever its bytes, and the order alone decides where
+        // it sits — the smallest file still leads A to Z on as much room as
+        // the largest, so its label stays readable.
+        let named = laid_out(Order::NameAsc);
+        let first = named.first().expect("tiles");
+        assert_eq!((first.rect.x, first.rect.y), (0.0, 0.0));
+        assert_eq!(
+            &*root.resolve(first.crumbs()).expect("node").name,
+            "alpha.bin"
+        );
+        let reference = area_of(&named, "delta.bin");
+        for name in ["alpha.bin", "bravo.bin", "charlie.bin"] {
+            let ratio = area_of(&named, name) / reference;
+            assert!((ratio - 1.0).abs() < 0.01, "{name} ratio {ratio}");
+        }
+
+        // Writing times order the same way, newest or oldest first, and
+        // share the area equally too: seconds are not a size either.
+        let mut timed = dir(
+            "timed",
+            vec![
+                file("alpha.bin", 10),
+                file("bravo.bin", 20),
+                file("charlie.bin", 30),
+                file("delta.bin", 40),
+            ],
+        );
+        for (name, seconds) in [
+            ("alpha.bin", 100),
+            ("bravo.bin", 400),
+            ("charlie.bin", 200),
+            ("delta.bin", 300),
+        ] {
+            timed
+                .children
+                .iter_mut()
+                .find(|child| &*child.name == name)
+                .expect("child")
+                .modified = seconds;
+        }
+        let timed_names = |order: Order| -> Vec<String> {
+            layout_ordered(
+                &timed,
+                &[],
+                bounds,
+                Metric::Bytes,
+                &options,
+                None,
+                order,
+            )
+            .iter()
+            .filter_map(|tile| timed.resolve(tile.crumbs()))
+            .map(|node| node.name.to_string())
+            .collect()
+        };
+        assert_eq!(
+            timed_names(Order::ModifiedNewest),
+            ["bravo.bin", "delta.bin", "charlie.bin", "alpha.bin"]
+        );
+        assert_eq!(
+            timed_names(Order::ModifiedOldest),
+            ["alpha.bin", "charlie.bin", "delta.bin", "bravo.bin"]
+        );
+        let timed_tiles = layout_ordered(
+            &timed,
+            &[],
+            bounds,
+            Metric::Bytes,
+            &options,
+            None,
+            Order::ModifiedNewest,
+        );
+        let timed_area = |name: &str| {
+            timed_tiles
+                .iter()
+                .find(|tile| {
+                    timed
+                        .resolve(tile.crumbs())
+                        .is_some_and(|node| &*node.name == name)
+                })
+                .map(|tile| tile.rect.area())
+                .expect("drawn")
+        };
+        let ratio = timed_area("delta.bin") / timed_area("alpha.bin");
+        assert!((ratio - 1.0).abs() < 0.01, "timed ratio {ratio}");
     }
 }

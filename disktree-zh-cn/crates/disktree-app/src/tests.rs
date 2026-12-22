@@ -17,7 +17,9 @@ use gpui_kit::{
 };
 use gpui_omarchy::Theme;
 
-use crate::state::{Disktree, Screen, View};
+use crate::file_kinds::FixedKind;
+use crate::palette::{ColorKey, Tone};
+use crate::state::{Disktree, Screen, Sort, SortKey, View};
 
 /// A directory with more children than one level draws, where the first child
 /// the merged tail swallowed is a directory: ninety-six files rank above
@@ -946,6 +948,22 @@ fn the_treemap_zooms_with_the_wheel_and_resets(cx: &mut TestAppContext) {
     let zoomed = read(&view, cx, |app| app.view.scale);
     assert!(zoomed > 1.0, "scale after zooming: {zoomed}");
 
+    // Keeps magnifying well past the old 5× cap, and stops at 10×.
+    update(&view, cx, |app, cx| {
+        for _ in 0..30 {
+            app.zoom_at(middle.x.as_f32(), middle.y.as_f32(), 1.25, false, cx);
+        }
+    });
+    let capped = read(&view, cx, |app| app.view.scale);
+    assert!(
+        (capped - crate::state::View::MAX_SCALE).abs() < f32::EPSILON,
+        "scale at the ceiling: {capped}"
+    );
+    assert!((capped - 10.0).abs() < f32::EPSILON, "ceiling: {capped}");
+    // Paint at the ceiling too: labels scale with the view, so the largest
+    // type sizes must shape and lay out without panicking.
+    draw(cx);
+
     press(cx, "0");
     assert!((read(&view, cx, |app| app.view.scale) - 1.0).abs() < f32::EPSILON);
 }
@@ -1165,9 +1183,10 @@ fn child_crumbs(app: &Disktree, parent: &[usize], name: &str) -> Vec<usize> {
     crumbs
 }
 
-/// Regression: the wheel magnified toward the deepest directory under the
-/// pointer, then went into the *top-level* one containing it, so the screen
-/// after the descent was never the area that was zoomed into.
+/// A notch into the mosaic goes into the directory under the pointer, one
+/// level at a time: the first notch enters the top-level directory the
+/// pointer is on, the next the directory under the pointer inside it. One
+/// level a notch is what makes the two directions each other's inverse.
 #[gpui_kit::test]
 fn the_wheel_goes_into_the_directory_it_zoomed_into(cx: &mut TestAppContext) {
     cx.update(gpui_omarchy::init);
@@ -1177,14 +1196,14 @@ fn the_wheel_goes_into_the_directory_it_zoomed_into(cx: &mut TestAppContext) {
 
     // Point at the middle of junk/deeper's contents: a directory one level
     // below a top-level one.
-    let (deeper, point) = update(&view, cx, |app, _| {
+    let (junk, deeper, point) = update(&view, cx, |app, _| {
         let junk = child_crumbs(app, &[], "junk");
         let deeper = child_crumbs(app, &junk, "deeper");
         let body = app.tile_body(&deeper).expect("deeper is drawn");
-        (deeper, (body.x + body.w / 2.0, body.y + body.h / 2.0))
+        (junk, deeper, (body.x + body.w / 2.0, body.y + body.h / 2.0))
     });
 
-    let mut entered = None;
+    let mut levels = Vec::new();
     for _ in 0..40 {
         let crumbs = update(&view, cx, |app, cx| {
             let (x, y) = app.view.unproject(point.0, point.1);
@@ -1195,18 +1214,15 @@ fn the_wheel_goes_into_the_directory_it_zoomed_into(cx: &mut TestAppContext) {
             app.crumbs.clone()
         });
         draw(cx);
-        if !crumbs.is_empty() {
-            entered = Some(crumbs);
+        if crumbs.len() > levels.len() {
+            levels.push(crumbs.clone());
+        }
+        if crumbs.len() >= deeper.len() {
             break;
         }
     }
-    assert_eq!(
-        entered.as_deref(),
-        Some(deeper.as_slice()),
-        "descended into the pointed-at directory, not its top-level ancestor"
-    );
+    assert_eq!(levels, vec![junk, deeper], "one level per notch");
 }
-
 /// Regression: a session that reopened inside a folder (`last-root.txt`) left
 /// the wheel with nowhere to go upwards — the down direction still entered
 /// subdirectories, the up direction stopped dead at the scanned root. Now the
@@ -1253,8 +1269,8 @@ fn the_wheel_out_of_zoom_goes_up_out_of_the_scanned_root(
     );
     assert_eq!(
         selected.as_deref(),
-        Some("junk"),
-        "the folder left behind stays selected"
+        Some("blob.bin"),
+        "the file highlighted inside the folder stays highlighted"
     );
 }
 
@@ -1460,6 +1476,10 @@ fn dragging_the_panel_edge_resizes_it_within_its_limits(
     let handle = cx.debug_bounds("panel-handle").expect("the panel is shown");
     let start = handle.center();
     let before = read(&view, cx, |app| app.panel_rems);
+    assert!(
+        (before - PANEL_MIN_REMS).abs() < 1e-6,
+        "the panel starts at its narrowest"
+    );
 
     // A drag starts on the first move and reports moves after it, as a real
     // pointer does in many small steps.
@@ -1485,6 +1505,10 @@ fn dragging_the_panel_edge_resizes_it_within_its_limits(
     assert!(
         (after - before - 10.0).abs() < 0.5,
         "160 px is 10 rem: {before} -> {after}"
+    );
+    update(&view, cx, |app, _| app.reset_panel_width());
+    assert!(
+        (read(&view, cx, |app| app.panel_rems) - PANEL_MIN_REMS).abs() < 1e-6
     );
 
     // The limits, for any edge position: a minimum, a maximum, and never
@@ -1553,7 +1577,9 @@ fn widening_reuses_the_tree_it_has_and_reads_only_the_rest(
     });
     assert_eq!(reused, before, "junk was reused, not walked again");
     assert!(rest, "what is outside it was walked");
-    assert_eq!(selected.as_deref(), Some("junk"), "where you came from");
+    // What was highlighted inside the folder left behind keeps the highlight;
+    // the folder itself only takes it when nothing inside was picked.
+    assert_eq!(selected.as_deref(), Some("blob.bin"), "the highlight stays");
 }
 
 #[gpui_kit::test]
@@ -1858,7 +1884,7 @@ fn switching_the_metric_keeps_the_directory_and_the_selection(
     });
     draw(cx);
 
-    update(&view, cx, |app, cx| app.set_mode(1, cx));
+    update(&view, cx, |app, cx| app.set_mode(2, cx));
     draw(cx);
     let (here, selected) = read(&view, cx, |app| {
         (
@@ -1871,7 +1897,7 @@ fn switching_the_metric_keeps_the_directory_and_the_selection(
     assert_eq!(here, root.join("big"));
     assert_eq!(selected, Some(root.join("big/one.bin")));
 
-    update(&view, cx, |app, cx| app.set_mode(0, cx));
+    update(&view, cx, |app, cx| app.set_mode(1, cx));
     draw(cx);
     assert_eq!(read(&view, cx, Disktree::current_path), root.join("big"));
 }
@@ -2559,4 +2585,1450 @@ fn a_watch_notices_a_file_made_beside_it() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     panic!("the watch did not report a file made beside it");
+}
+
+// ── 逐级下钻与中键平移 ─────────────────────────────────────────────────
+
+/// A chain of single-child directories, one per notch: `a/b/c/d`, with a leaf
+/// at the bottom so the last one is not empty.
+fn chain() -> tempfile::TempDir {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let bottom = temp.path().join("a/b/c/d");
+    std::fs::create_dir_all(&bottom).expect("mkdir");
+    std::fs::write(bottom.join("leaf.bin"), vec![b'x'; 1_000]).expect("write");
+    temp
+}
+
+/// The middle of the mosaic, where the tests below point.
+fn middle(view: &Entity<Disktree>, cx: &Window) -> Point<Pixels> {
+    read(view, cx, |app| {
+        let size = app.treemap_size.get();
+        Point::new(size.width / 2.0, size.height / 2.0)
+    })
+}
+
+/// One notch up, the way the wheel sends it.
+fn notch_up(view: &Entity<Disktree>, cx: &mut Window, at: Point<Pixels>) {
+    update(view, cx, |app, cx| {
+        app.zoom_at(at.x.as_f32(), at.y.as_f32(), 1.25, true, cx);
+    });
+}
+
+/// Clicking a deep tile and then zooming walks the path down to it, one level
+/// per notch — a, b, c, d for four notches — instead of magnifying the small
+/// tile first and only then going inside.
+#[gpui_kit::test]
+fn zooming_on_the_selected_tile_walks_down_to_it(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = chain();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let at = middle(&view, cx);
+
+    let selected = vec![0usize, 0, 0, 0];
+    update(&view, cx, |app, cx| {
+        app.select_by_click(Some(selected.clone()), cx);
+    });
+
+    for depth in 1..=4_usize {
+        notch_up(&view, cx, at);
+        let (crumbs, highlighted) =
+            read(&view, cx, |app| (app.crumbs.clone(), app.selected.clone()));
+        assert_eq!(crumbs, selected[..depth].to_vec(), "after {depth} notches");
+        assert_eq!(
+            highlighted,
+            Some(selected.clone()),
+            "the tile the reader clicked stays selected"
+        );
+    }
+
+    // At the tile itself nothing is further down, so the wheel magnifies.
+    notch_up(&view, cx, at);
+    assert_eq!(read(&view, cx, |app| app.crumbs.clone()), selected);
+    assert!(read(&view, cx, |app| app.view.scale) > 1.0);
+}
+
+/// A file has nothing inside: the walk stops in the directory that holds it
+/// and the wheel goes back to magnifying.
+#[gpui_kit::test]
+fn zooming_stops_where_the_selection_is_a_file(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let holder = temp.path().join("a/b/c");
+    std::fs::create_dir_all(&holder).expect("mkdir");
+    std::fs::write(holder.join("leaf.bin"), vec![b'x'; 1_000]).expect("write");
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let at = middle(&view, cx);
+
+    let file = vec![0usize, 0, 0, 0];
+    update(&view, cx, |app, cx| app.select_by_click(Some(file), cx));
+
+    for _ in 0..3 {
+        notch_up(&view, cx, at);
+    }
+    assert_eq!(read(&view, cx, |app| app.crumbs.clone()), vec![0, 0, 0]);
+
+    notch_up(&view, cx, at);
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs.clone()),
+        vec![0, 0, 0],
+        "a file is not a level to enter"
+    );
+    assert!(read(&view, cx, |app| app.view.scale) > 1.0);
+}
+
+/// Scrolling back out of the levels the wheel came down keeps the tile the
+/// reader picked in hand: turn around mid-walk and the other direction picks
+/// the walk back up where it stopped instead of stranding them.
+#[gpui_kit::test]
+fn scrolling_back_keeps_the_target_in_hand(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = chain();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let at = middle(&view, cx);
+
+    let deep = vec![0usize, 0, 0, 0];
+    update(&view, cx, |app, cx| {
+        app.select_by_click(Some(deep.clone()), cx);
+    });
+    notch_up(&view, cx, at);
+    notch_up(&view, cx, at);
+    assert_eq!(read(&view, cx, |app| app.crumbs.clone()), vec![0usize, 0]);
+
+    // Back out one level: the walked-into directory is left, the clicked
+    // tile stays selected and stays the target.
+    update(&view, cx, |app, cx| {
+        app.zoom_at(at.x.as_f32(), at.y.as_f32(), 1.0 / 1.25, true, cx);
+    });
+    assert_eq!(read(&view, cx, |app| app.crumbs.clone()), vec![0usize]);
+    assert_eq!(
+        read(&view, cx, |app| app.selected.clone()),
+        Some(deep.clone())
+    );
+
+    // Turning around again resumes the walk from here.
+    for _ in 0..3 {
+        notch_up(&view, cx, at);
+    }
+    assert_eq!(read(&view, cx, |app| app.crumbs.clone()), deep);
+}
+/// A widening rescan renumbers the whole tree, so the walk holds its target
+/// as a path, not as crumbs: backing all the way out to a drive and waiting
+/// for the scan keeps the clicked folder selected, and the wheel then walks
+/// back to it one level per notch.
+#[gpui_kit::test]
+fn a_widening_rescan_keeps_the_walk_target(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let bottom = temp.path().join("drive/a/b/c/d");
+    std::fs::create_dir_all(&bottom).expect("mkdir");
+    std::fs::write(bottom.join("leaf.bin"), vec![b'x'; 1_000]).expect("write");
+
+    let (view, cx) = view_over(&temp.path().join("drive/a/b/c"), cx);
+    draw(cx);
+    let at = middle(&view, cx);
+
+    // Things inside the scanned root only: `d`, which is index 0.
+    update(&view, cx, |app, cx| {
+        app.select_by_click(Some(vec![0usize]), cx);
+    });
+
+    // The wheel out at the bottom widens the scan to the drive.
+    update(&view, cx, |app, cx| {
+        app.widen_to(temp.path().join("drive"), cx);
+    });
+    finish_scan(&view, cx);
+    draw(cx);
+
+    let selected = read(&view, cx, |app| {
+        app.selected.clone().and_then(|crumbs| {
+            app.node_at(&crumbs).map(|node| node.name.to_string())
+        })
+    });
+    assert_eq!(
+        selected.as_deref(),
+        Some("d"),
+        "the clicked folder stays selected across the rescan"
+    );
+
+    for (step, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        notch_up(&view, cx, at);
+        let (depth, reached) = read(&view, cx, |app| {
+            let crumbs = app.crumbs.clone();
+            (
+                crumbs.len(),
+                app.node_at(&crumbs).map(|node| node.name.to_string()),
+            )
+        });
+        assert_eq!(depth, step + 1, "one level per notch, into {name}");
+        assert_eq!(reached.as_deref(), Some(name));
+    }
+}
+/// A selection made some other way — restored, or picked by the keyboard —
+/// does not arm the walk: only a click on the tile does, so an opened window
+/// does not start descending on its own.
+#[gpui_kit::test]
+fn a_selection_made_without_a_click_does_not_walk(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = chain();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let at = middle(&view, cx);
+
+    let deep = vec![0usize, 0, 0, 0];
+    update(&view, cx, |app, cx| app.select(Some(deep.clone()), cx));
+    notch_up(&view, cx, at);
+
+    // The pointer still decides here, one level a notch: `a`, not the
+    // four-level path the selection points at.
+    assert_eq!(read(&view, cx, |app| app.crumbs.clone()), vec![0usize]);
+}
+
+/// A directory too small to ever fill the viewport still enters within a few
+/// notches: the cap, not the fit, decides how far the wheel magnifies.
+#[gpui_kit::test]
+fn a_small_directory_enters_within_the_cap(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(temp.path().join("big.bin"), vec![b'x'; 2_000_000])
+        .expect("write");
+    std::fs::create_dir_all(temp.path().join("small")).expect("mkdir");
+    std::fs::write(temp.path().join("small/leaf.bin"), vec![b'x'; 20_000])
+        .expect("write");
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let small = temp.path().join("small");
+    // Viewport coordinates, the ones `zoom_at` takes: no window origin here.
+    let at = update(&view, cx, |app, _| {
+        let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+        let tile = tiles
+            .iter()
+            .find(|tile| {
+                app.path_at(tile.crumbs()).as_deref() == Some(small.as_path())
+            })
+            .expect("the small directory is drawn");
+        let screen = app.view.project(tile.rect);
+        Point::new(px(screen.x + screen.w / 2.0), px(screen.y + screen.h / 2.0))
+    });
+
+    let mut notches = 0;
+    while notches < 8 {
+        notch_up(&view, cx, at);
+        notches += 1;
+        if !read(&view, cx, |app| app.crumbs.is_empty()) {
+            break;
+        }
+    }
+    assert!(notches <= 6, "took {notches} notches to enter");
+}
+
+/// The middle button pans while held and moved, and marks when tapped: the
+/// two are told apart by how far the press travelled, not by a mode.
+#[gpui_kit::test]
+fn a_middle_drag_pans_and_a_middle_tap_marks(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let at = middle(&view, cx);
+    // Mouse events arrive in window coordinates; `zoom_at` takes viewport ones.
+    let on_window = read(&view, cx, |app| {
+        let origin = app.treemap_origin.get();
+        Point::new(origin.x + at.x, origin.y + at.y)
+    });
+
+    // Magnify first: at 1× there is nothing to pan into.
+    update(&view, cx, |app, cx| {
+        app.zoom_at(at.x.as_f32(), at.y.as_f32(), 2.0, false, cx);
+    });
+    let before = read(&view, cx, |app| (app.view.origin_x, app.view.origin_y));
+
+    let down = gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Middle,
+        position: on_window,
+        modifiers: gpui_kit::Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    update(&view, cx, |app, cx| app.on_mouse_down(&down, cx));
+    assert_eq!(
+        read(&view, cx, |app| app.marks.items().len()),
+        0,
+        "a press marks nothing until it is released"
+    );
+
+    let dragged = gpui_kit::MouseMoveEvent {
+        position: Point::new(on_window.x - px(120.0), on_window.y - px(60.0)),
+        pressed_button: Some(gpui_kit::MouseButton::Middle),
+        modifiers: gpui_kit::Modifiers::none(),
+    };
+    update(&view, cx, |app, cx| app.on_mouse_move(&dragged, cx));
+    let after = read(&view, cx, |app| (app.view.origin_x, app.view.origin_y));
+    assert!(
+        after.0 > before.0 && after.1 > before.1,
+        "dragging up and left moves the view down and right: {before:?} → {after:?}"
+    );
+
+    let released = gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Middle,
+        position: dragged.position,
+        modifiers: gpui_kit::Modifiers::none(),
+        click_count: 1,
+    };
+    update(&view, cx, |app, cx| app.on_mouse_up(&released, cx));
+    assert_eq!(
+        read(&view, cx, |app| app.marks.items().len()),
+        0,
+        "a drag is not a mark"
+    );
+
+    // A tap: down and up in the same place, which marks the tile under it.
+    let tap = gpui_kit::MouseDownEvent {
+        position: on_window,
+        ..down
+    };
+    update(&view, cx, |app, cx| app.on_mouse_down(&tap, cx));
+    let lifted = gpui_kit::MouseUpEvent {
+        position: on_window,
+        ..released
+    };
+    update(&view, cx, |app, cx| app.on_mouse_up(&lifted, cx));
+    assert_eq!(
+        read(&view, cx, |app| app.marks.items().len()),
+        1,
+        "a middle click still marks"
+    );
+}
+
+/// Opening a folder highlights its biggest file; the wheel out widens the
+/// scan to the folder that holds it, and the wheel back in enters that folder
+/// again — the highlight stays on the file the whole way. What the reader
+/// hit was the highlight turning into the folder's own name.
+#[gpui_kit::test]
+fn scrolling_out_and_back_in_keeps_the_highlighted_file(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let data = temp.path().join("data");
+    std::fs::create_dir_all(&data).expect("mkdir");
+    std::fs::write(data.join("img001.txt"), vec![b'x'; 20_000]).expect("write");
+    std::fs::write(data.join("img002.txt"), vec![b'x'; 5_000]).expect("write");
+    std::fs::create_dir_all(temp.path().join("other")).expect("mkdir");
+    std::fs::write(temp.path().join("other/leaf.bin"), vec![b'x'; 30_000])
+        .expect("write");
+
+    let (view, cx) = view_over(&data, cx);
+    draw(cx);
+
+    let img = update(&view, cx, |app, _| {
+        app.node_at(&app.crumbs.clone())
+            .and_then(|node| {
+                node.children.iter().position(|c| &*c.name == "img001.txt")
+            })
+            .map(|index| vec![index])
+    })
+    .expect("the file is there");
+    update(&view, cx, |app, cx| app.select(Some(img.clone()), cx));
+
+    // Back a notch at the bottom of the zoom: the scan widens to `temp`.
+    let at = middle(&view, cx);
+    update(&view, cx, |app, cx| {
+        app.zoom_at(at.x.as_f32(), at.y.as_f32(), 1.0 / 1.25, true, cx);
+    });
+    finish_scan(&view, cx);
+    draw(cx);
+
+    let selected = |view: &Entity<Disktree>, cx: &Window| {
+        read(view, cx, |app| {
+            app.selected.clone().and_then(|crumbs| {
+                app.node_at(&crumbs).map(|n| n.name.to_string())
+            })
+        })
+    };
+    assert_eq!(
+        selected(&view, cx).as_deref(),
+        Some("img001.txt"),
+        "scrolling out keeps the highlighted file, not the folder left behind"
+    );
+
+    // In a notch, over the folder itself.
+    let over_data = update(&view, cx, |app, _| {
+        let crumbs = app.crumbs_for_path(&data)?;
+        let rect = app.tile_rect(&crumbs)?;
+        let screen = app.view.project(rect);
+        Some(Point::new(
+            px(screen.x + screen.w / 2.0),
+            px(screen.y + screen.h / 2.0),
+        ))
+    })
+    .expect("the folder is drawn");
+    notch_up(&view, cx, over_data);
+
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs_for_path(&data)),
+        Some(read(&view, cx, |app| app.crumbs.clone())),
+        "the wheel went back into the folder"
+    );
+    assert_eq!(
+        selected(&view, cx).as_deref(),
+        Some("img001.txt"),
+        "and the file inside it is still the highlight"
+    );
+}
+/// The plain wheel only magnifies now; ctrl and the wheel are what move a
+/// level, so the view stays under the reader's hand and walking has a key of
+/// its own.
+#[gpui_kit::test]
+fn the_plain_wheel_only_magnifies_and_ctrl_walks_a_level(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = chain();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let at = middle(&view, cx);
+
+    for _ in 0..3 {
+        update(&view, cx, |app, cx| {
+            app.zoom_at(at.x.as_f32(), at.y.as_f32(), 1.25, false, cx);
+        });
+    }
+    assert!(
+        read(&view, cx, |app| app.crumbs.is_empty()),
+        "a plain notch stays outside the directories"
+    );
+    assert!(
+        read(&view, cx, |app| app.view.scale) > 1.0,
+        "and it does magnify"
+    );
+
+    update(&view, cx, |app, cx| {
+        app.step_in(at.x.as_f32(), at.y.as_f32(), cx);
+    });
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs.len()),
+        1,
+        "ctrl and a notch in go one level in"
+    );
+
+    update(&view, cx, Disktree::step_out);
+
+    assert!(
+        read(&view, cx, |app| app.crumbs.is_empty()),
+        "ctrl and a notch out come back one level"
+    );
+}
+
+/// Ctrl and the wheel go by what is under the pointer, not by what was
+/// clicked before: moving onto another folder enters that folder instead.
+#[gpui_kit::test]
+fn ctrl_wheel_enters_the_hovered_directory_not_the_selected_one(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let alpha = temp.path().join("alpha");
+    let beta = temp.path().join("beta");
+    std::fs::create_dir_all(&alpha).expect("mkdir");
+    std::fs::create_dir_all(&beta).expect("mkdir");
+    std::fs::write(alpha.join("data.bin"), vec![b'x'; 60_000]).expect("write");
+    std::fs::write(beta.join("leaf.bin"), vec![b'x'; 30_000]).expect("write");
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let alpha_crumbs = read(&view, cx, |app| app.crumbs_for_path(&alpha))
+        .expect("alpha is drawn");
+    update(&view, cx, |app, cx| {
+        app.select_by_click(Some(alpha_crumbs.clone()), cx);
+    });
+    let over_beta = update(&view, cx, |app, _| {
+        let crumbs = app.crumbs_for_path(&beta)?;
+        let rect = app.tile_rect(&crumbs)?;
+        let screen = app.view.project(rect);
+        Some(Point::new(
+            px(screen.x + screen.w / 2.0),
+            px(screen.y + screen.h / 2.0),
+        ))
+    })
+    .expect("beta is drawn");
+    update(&view, cx, |app, cx| {
+        app.step_in(over_beta.x.as_f32(), over_beta.y.as_f32(), cx);
+    });
+
+    let expected = read(&view, cx, |app| app.crumbs_for_path(&beta));
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs.clone()),
+        expected.expect("beta is still in the tree"),
+        "ctrl and a notch in entered the folder under the pointer"
+    );
+}
+
+/// Backing out and turning round follows the pointer too: the folder left
+/// behind is not remembered as the next target.
+#[gpui_kit::test]
+fn ctrl_wheel_out_then_in_follows_the_pointer(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let alpha = temp.path().join("alpha");
+    let beta = temp.path().join("beta");
+    std::fs::create_dir_all(&alpha).expect("mkdir");
+    std::fs::create_dir_all(&beta).expect("mkdir");
+    std::fs::write(alpha.join("data.bin"), vec![b'x'; 60_000]).expect("write");
+    std::fs::write(beta.join("leaf.bin"), vec![b'x'; 30_000]).expect("write");
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let center_of = |view: &Entity<Disktree>, cx: &mut Window, path: &Path| {
+        update(view, cx, |app, _| {
+            let crumbs = app.crumbs_for_path(path)?;
+            let rect = app.tile_rect(&crumbs)?;
+            let screen = app.view.project(rect);
+            Some(Point::new(
+                px(screen.x + screen.w / 2.0),
+                px(screen.y + screen.h / 2.0),
+            ))
+        })
+        .unwrap_or_else(|| panic!("{} is drawn", path.display()))
+    };
+    let over_alpha = center_of(&view, cx, &alpha);
+    update(&view, cx, |app, cx| {
+        app.step_in(over_alpha.x.as_f32(), over_alpha.y.as_f32(), cx);
+    });
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs_for_path(&alpha)),
+        Some(read(&view, cx, |app| app.crumbs.clone())),
+        "first notch enters alpha"
+    );
+    draw(cx);
+
+    update(&view, cx, Disktree::step_out);
+    assert!(
+        read(&view, cx, |app| app.crumbs.is_empty()),
+        "second notch backs out to the root"
+    );
+    draw(cx);
+
+    let over_beta = center_of(&view, cx, &beta);
+    update(&view, cx, |app, cx| {
+        app.step_in(over_beta.x.as_f32(), over_beta.y.as_f32(), cx);
+    });
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs_for_path(&beta)),
+        Some(read(&view, cx, |app| app.crumbs.clone())),
+        "turning around enters the folder under the pointer instead of alpha"
+    );
+}
+
+/// Nothing enterable under the pointer means no move, even when a folder is
+/// selected: the selection stays for the sidebar but does not steer the wheel.
+#[gpui_kit::test]
+fn ctrl_wheel_does_nothing_without_a_directory_under_the_pointer(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let alpha = temp.path().join("alpha");
+    let top_file = temp.path().join("top.bin");
+    std::fs::create_dir_all(&alpha).expect("mkdir");
+    std::fs::write(alpha.join("data.bin"), vec![b'x'; 60_000]).expect("write");
+    std::fs::write(&top_file, vec![b'x'; 20_000]).expect("write");
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let alpha_crumbs = read(&view, cx, |app| app.crumbs_for_path(&alpha))
+        .expect("alpha is drawn");
+    update(&view, cx, |app, cx| {
+        app.select_by_click(Some(alpha_crumbs.clone()), cx);
+    });
+    let over_file = update(&view, cx, |app, _| {
+        let crumbs = app.crumbs_for_path(&top_file)?;
+        let rect = app.tile_rect(&crumbs)?;
+        let screen = app.view.project(rect);
+        Some(Point::new(
+            px(screen.x + screen.w / 2.0),
+            px(screen.y + screen.h / 2.0),
+        ))
+    })
+    .expect("top.bin is drawn");
+
+    update(&view, cx, |app, cx| {
+        app.step_in(over_file.x.as_f32(), over_file.y.as_f32(), cx);
+    });
+    assert!(
+        read(&view, cx, |app| app.crumbs.is_empty()),
+        "a file under the pointer has no level to enter"
+    );
+    assert_eq!(
+        read(&view, cx, |app| app.selected.clone()),
+        Some(alpha_crumbs),
+        "and the wheel did not fall back to the selected folder"
+    );
+
+    update(&view, cx, |app, cx| {
+        app.step_in(-40.0, -40.0, cx);
+    });
+    assert!(
+        read(&view, cx, |app| app.crumbs.is_empty()),
+        "outside the mosaic there is nothing to enter either"
+    );
+}
+/// Backing out of a folder twice and turning round goes back into the folder
+/// that was left behind, not into whatever the pointer happens to sit over:
+/// out and in are each other's inverse. The reader hit the opposite — two
+/// notches out, two in, and the scan landed in a sibling branch.
+#[gpui_kit::test]
+fn turning_round_after_backing_out_enters_the_folder_left_behind(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let data = temp.path().join("cases/many/data");
+    std::fs::create_dir_all(&data).expect("mkdir");
+    std::fs::write(data.join("img001.txt"), vec![b'x'; 20_000]).expect("write");
+    let sibling = temp.path().join("cases/other");
+    std::fs::create_dir_all(&sibling).expect("mkdir");
+    std::fs::write(sibling.join("leaf.bin"), vec![b'x'; 60_000])
+        .expect("write");
+
+    let (view, cx) = view_over(&data, cx);
+    draw(cx);
+    let at = middle(&view, cx);
+    for _ in 0..2 {
+        update(&view, cx, |app, cx| {
+            app.zoom_at(at.x.as_f32(), at.y.as_f32(), 1.0 / 1.25, true, cx);
+        });
+        finish_scan(&view, cx);
+        draw(cx);
+    }
+    assert_eq!(
+        read(&view, cx, |app| app.root_path.clone()),
+        temp.path().join("cases"),
+        "two notches out land on cases"
+    );
+
+    // The pointer sits over the sibling branch, not over the folder left.
+    let over_sibling = update(&view, cx, |app, _| {
+        let crumbs = app.crumbs_for_path(&sibling)?;
+        let rect = app.tile_rect(&crumbs)?;
+        let screen = app.view.project(rect);
+        Some(Point::new(
+            px(screen.x + screen.w / 2.0),
+            px(screen.y + screen.h / 2.0),
+        ))
+    })
+    .expect("the sibling is drawn");
+    notch_up(&view, cx, over_sibling);
+
+    let many = temp.path().join("cases/many");
+    let expected = read(&view, cx, |app| app.crumbs_for_path(&many));
+    assert_eq!(
+        Some(read(&view, cx, |app| app.crumbs.clone())),
+        expected,
+        "the notch went back into the folder that was left behind"
+    );
+    assert_eq!(
+        read(&view, cx, |app| app.crumbs_for_path(&app.current_path())),
+        expected,
+        "and that folder is the one on screen"
+    );
+    assert_eq!(
+        read(&view, cx, |app| {
+            app.selected.clone().and_then(|crumbs| {
+                app.node_at(&crumbs).map(|n| n.name.to_string())
+            })
+        })
+        .as_deref(),
+        Some("img001.txt"),
+        "and the highlight never moved"
+    );
+}
+/// Backing out to the root and turning round goes back in one level at a
+/// time, into the folder the click came from — not into whatever the index
+/// happens to point at once the tree has been renumbered.
+#[gpui_kit::test]
+fn backing_out_to_the_root_then_going_in_walks_the_path_again(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let deep = temp.path().join("one/two/three/four");
+    std::fs::create_dir_all(&deep).expect("mkdir");
+    std::fs::write(deep.join("leaf.bin"), vec![b'x'; 1_000]).expect("write");
+    // Siblings, so the path's indices are not trivially 0 all the way down.
+    std::fs::create_dir_all(temp.path().join("alpha")).expect("mkdir");
+    std::fs::write(temp.path().join("alpha/big.bin"), vec![b'x'; 40_000])
+        .expect("write");
+    std::fs::write(temp.path().join("zzz.bin"), vec![b'x'; 5_000])
+        .expect("write");
+
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let at = middle(&view, cx);
+
+    let four = update(&view, cx, |app, _| app.crumbs_for_path(&deep));
+    let four = four.expect("the chain is scanned");
+    update(&view, cx, |app, cx| {
+        app.select_by_click(Some(four.clone()), cx);
+    });
+
+    let name_at_root = |view: &Entity<Disktree>, cx: &Window| {
+        read(view, cx, |app| {
+            let crumbs = app.crumbs.clone();
+            (
+                crumbs.len(),
+                app.node_at(&crumbs).map(|node| node.name.to_string()),
+            )
+        })
+    };
+
+    notch_up(&view, cx, at);
+    assert_eq!(name_at_root(&view, cx), (1, Some("one".to_owned())));
+    notch_up(&view, cx, at);
+    assert_eq!(name_at_root(&view, cx), (2, Some("two".to_owned())));
+
+    // Two notches back out at the bottom of the zoom: the root again.
+    for _ in 0..2 {
+        update(&view, cx, |app, cx| {
+            app.zoom_at(at.x.as_f32(), at.y.as_f32(), 1.0 / 1.25, true, cx);
+        });
+    }
+    assert_eq!(name_at_root(&view, cx).0, 0, "back at the root");
+
+    for (step, name) in ["one", "two", "three", "four"].into_iter().enumerate()
+    {
+        notch_up(&view, cx, at);
+        let (depth, reached) = name_at_root(&view, cx);
+        assert_eq!(depth, step + 1, "one level per notch, into {name}");
+        assert_eq!(reached.as_deref(), Some(name));
+    }
+}
+
+/// A directory whose entries disagree on every field the sort offers, so
+/// each key and direction puts them in a different order.
+///
+/// `pack` holds five one-byte files stamped 500 s in: the smallest by size,
+/// first by file count, and fourth by time.
+fn sorting_fixture() -> tempfile::TempDir {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let stamp = |path: &Path, seconds: u64| {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open");
+        file.set_modified(base + Duration::from_secs(seconds))
+            .expect("mtime");
+    };
+    for (name, bytes, seconds) in [
+        ("alpha.bin", 100, 3_000),
+        ("bravo.bin", 200, 1_000),
+        ("mike.bin", 300, 0),
+        ("zulu.bin", 400, 2_000),
+    ] {
+        let path = temp.path().join(name);
+        std::fs::write(&path, vec![b'x'; bytes]).expect("write");
+        stamp(&path, seconds);
+    }
+    let pack = temp.path().join("pack");
+    std::fs::create_dir_all(&pack).expect("mkdir");
+    for index in 0..5 {
+        let path = pack.join(format!("tiny-{index}.bin"));
+        std::fs::write(&path, b"x").expect("write");
+        stamp(&path, 500);
+    }
+    temp
+}
+
+/// The sibling list takes the chosen field and end; out of the box it is
+/// the largest first, as it was before there was a choice.
+#[gpui_kit::test]
+fn the_sibling_list_takes_the_chosen_sort_key_and_direction(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_omarchy::init);
+    let temp = sorting_fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let names = |view: &Entity<Disktree>, cx: &Window| -> Vec<String> {
+        read(view, cx, |app| {
+            app.siblings(&[])
+                .0
+                .into_iter()
+                .map(|row| row.name)
+                .collect()
+        })
+    };
+    assert_eq!(
+        names(&view, cx),
+        ["zulu.bin", "mike.bin", "bravo.bin", "alpha.bin", "pack"],
+        "largest first out of the box"
+    );
+
+    let cases: [(SortKey, bool, [&str; 5]); 8] = [
+        (
+            SortKey::Name,
+            false,
+            ["alpha.bin", "bravo.bin", "mike.bin", "pack", "zulu.bin"],
+        ),
+        (
+            SortKey::Name,
+            true,
+            ["zulu.bin", "pack", "mike.bin", "bravo.bin", "alpha.bin"],
+        ),
+        (
+            SortKey::Bytes,
+            true,
+            ["zulu.bin", "mike.bin", "bravo.bin", "alpha.bin", "pack"],
+        ),
+        (
+            SortKey::Bytes,
+            false,
+            ["pack", "alpha.bin", "bravo.bin", "mike.bin", "zulu.bin"],
+        ),
+        (
+            SortKey::Files,
+            true,
+            ["pack", "alpha.bin", "bravo.bin", "mike.bin", "zulu.bin"],
+        ),
+        (
+            SortKey::Files,
+            false,
+            ["alpha.bin", "bravo.bin", "mike.bin", "zulu.bin", "pack"],
+        ),
+        (
+            SortKey::Modified,
+            true,
+            ["alpha.bin", "zulu.bin", "bravo.bin", "pack", "mike.bin"],
+        ),
+        (
+            SortKey::Modified,
+            false,
+            ["mike.bin", "pack", "bravo.bin", "zulu.bin", "alpha.bin"],
+        ),
+    ];
+    for (key, desc, expected) in cases {
+        update(&view, cx, |app, _| {
+            app.sort = Sort { key, desc };
+        });
+        assert_eq!(names(&view, cx), expected, "{key:?} desc={desc}");
+    }
+}
+
+/// Tab and Shift+Tab walk the siblings in the same order the list shows.
+#[gpui_kit::test]
+fn tab_walks_the_siblings_in_the_chosen_sort_order(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = sorting_fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, cx| {
+        app.sort = Sort {
+            key: SortKey::Name,
+            desc: false,
+        };
+        app.select(None, cx);
+    });
+    draw(cx);
+    let selected = |view: &Entity<Disktree>, cx: &Window| -> String {
+        read(view, cx, |app| {
+            let crumbs = app.selected.clone().expect("something is selected");
+            app.node_at(&crumbs).expect("the node").name.to_string()
+        })
+    };
+    let mut forwards = Vec::new();
+    for _ in 0..5 {
+        press(cx, "tab");
+        forwards.push(selected(&view, cx));
+    }
+    assert_eq!(
+        forwards,
+        ["alpha.bin", "bravo.bin", "mike.bin", "pack", "zulu.bin"]
+    );
+    // Shift+Tab retraces the same ring in reverse.
+    press(cx, "shift-tab");
+    assert_eq!(selected(&view, cx), "pack");
+    press(cx, "shift-tab");
+    assert_eq!(selected(&view, cx), "mike.bin");
+}
+
+/// The Name | Size | Files | Age control: a click on another segment picks
+/// that field at its usual end (Name A to Z, the rest largest or newest
+/// first); a click on the segment already on turns its arrow round and
+/// changes nothing else; and the tiles are laid out in that same order.
+#[gpui_kit::test]
+fn the_mode_control_picks_a_field_and_turns_it_round(cx: &mut TestAppContext) {
+    use gpui_kit::Modifiers;
+
+    cx.update(gpui_omarchy::init);
+    let temp = sorting_fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    draw(cx);
+
+    let click = |id: &'static str, cx: &mut Window| {
+        let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        draw(cx);
+    };
+    // The top-level tiles in the order they were placed; the first one owns
+    // the top-left corner.
+    let tiles = |cx: &mut Window| -> Vec<String> {
+        update(&view, cx, |app, _| {
+            let tree = app.tree.clone().expect("tree");
+            app.layout()
+                .map(|tiles| {
+                    tiles
+                        .iter()
+                        .filter(|tile| tile.depth == 0)
+                        .filter_map(|tile| {
+                            tree.resolve(tile.crumbs())
+                                .map(|node| node.name.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    };
+    // The tile closest to the top-left corner, whichever order put it there.
+    let corner = |cx: &mut Window| -> String {
+        update(&view, cx, |app, _| {
+            let tree = app.tree.clone().expect("tree");
+            let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+            let tile = tiles
+                .iter()
+                .filter(|tile| tile.depth == 0)
+                .min_by(|left, right| {
+                    (left.rect.y, left.rect.x)
+                        .partial_cmp(&(right.rect.y, right.rect.x))
+                        .expect("finite rects")
+                })
+                .expect("a tile");
+            tree.resolve(tile.crumbs())
+                .map(|node| node.name.to_string())
+                .expect("node")
+        })
+    };
+    // `pack` holds five bytes against the others' hundreds, so the layout is
+    // free to drop it as a sliver (under `min_tile`) in some orders; the rest
+    // are always drawn.
+    let shown = |cx: &mut Window| -> Vec<String> {
+        tiles(cx)
+            .into_iter()
+            .filter(|name| name != "pack")
+            .collect()
+    };
+    // Largest top-level tile area over the smallest: 1 means every tile got
+    // the same room, as the name and time orders give.
+    let area_spread = |cx: &mut Window| -> f32 {
+        update(&view, cx, |app, _| {
+            let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+            let areas: Vec<f32> = tiles
+                .iter()
+                .filter(|tile| tile.depth == 0)
+                .map(|tile| tile.rect.w * tile.rect.h)
+                .collect();
+            let min = areas.iter().copied().fold(f32::INFINITY, f32::min);
+            let max = areas.iter().copied().fold(0.0_f32, f32::max);
+            max / min
+        })
+    };
+
+    // Out of the box: size, largest first.
+    read(&view, cx, |app| {
+        assert_eq!(
+            app.sort,
+            Sort {
+                key: SortKey::Bytes,
+                desc: true
+            }
+        );
+        assert_eq!(app.mode_index(), 1);
+    });
+    assert_eq!(
+        shown(cx),
+        ["zulu.bin", "mike.bin", "bravo.bin", "alpha.bin"]
+    );
+
+    // Name takes its usual end: A to Z, from the top-left corner.
+    click("sort-name", cx);
+    read(&view, cx, |app| {
+        assert_eq!(
+            app.sort,
+            Sort {
+                key: SortKey::Name,
+                desc: false
+            }
+        );
+        assert_eq!(app.mode_index(), 0);
+    });
+    assert_eq!(
+        shown(cx),
+        ["alpha.bin", "bravo.bin", "mike.bin", "zulu.bin"]
+    );
+    assert_eq!(corner(cx), "alpha.bin", "alpha.bin starts at the corner");
+    assert!(
+        area_spread(cx) < 1.02,
+        "a name is not a size: every tile shares the area, spread {}",
+        area_spread(cx)
+    );
+
+    // Clicking it again turns the arrow round, and nothing else changes.
+    click("sort-name", cx);
+    read(&view, cx, |app| {
+        assert_eq!(
+            app.sort,
+            Sort {
+                key: SortKey::Name,
+                desc: true
+            }
+        );
+        assert_eq!(app.mode_index(), 0);
+    });
+    assert_eq!(
+        shown(cx),
+        ["zulu.bin", "mike.bin", "bravo.bin", "alpha.bin"]
+    );
+    assert_eq!(corner(cx), "zulu.bin", "zulu.bin starts at the corner");
+    assert!(
+        area_spread(cx) < 1.02,
+        "name order reversed still shares the area equally, spread {}",
+        area_spread(cx)
+    );
+
+    // Files: most first; pack, with five files, leads.
+    click("sort-files", cx);
+    read(&view, cx, |app| {
+        assert_eq!(
+            app.sort,
+            Sort {
+                key: SortKey::Files,
+                desc: true
+            }
+        );
+        assert_eq!(app.mode_index(), 2);
+    });
+    assert_eq!(
+        tiles(cx).first().map(String::as_str),
+        Some("pack"),
+        "pack leads by file count"
+    );
+    assert_eq!(
+        shown(cx),
+        ["alpha.bin", "bravo.bin", "mike.bin", "zulu.bin"]
+    );
+
+    // Age: newest first; a time is not a size, so tiles share the area.
+    click("sort-time", cx);
+    read(&view, cx, |app| {
+        assert_eq!(
+            app.sort,
+            Sort {
+                key: SortKey::Modified,
+                desc: true
+            }
+        );
+        assert_eq!(app.mode_index(), 3);
+    });
+    assert_eq!(
+        shown(cx),
+        ["alpha.bin", "zulu.bin", "bravo.bin", "mike.bin"]
+    );
+    assert!(
+        area_spread(cx) < 1.02,
+        "age order shares the area equally, spread {}",
+        area_spread(cx)
+    );
+
+    // Age again turns it round: oldest first.
+    click("sort-time", cx);
+    read(&view, cx, |app| {
+        assert_eq!(
+            app.sort,
+            Sort {
+                key: SortKey::Modified,
+                desc: false
+            }
+        );
+        assert_eq!(app.mode_index(), 3);
+    });
+    assert_eq!(
+        shown(cx),
+        ["mike.bin", "bravo.bin", "zulu.bin", "alpha.bin"]
+    );
+
+    // Back to size: largest first, with tiles sized by bytes again.
+    click("sort-bytes", cx);
+    assert_eq!(
+        shown(cx),
+        ["zulu.bin", "mike.bin", "bravo.bin", "alpha.bin"]
+    );
+    assert!(
+        area_spread(cx) > 1.5,
+        "size order sizes tiles by bytes, spread {}",
+        area_spread(cx)
+    );
+    click("sort-bytes", cx);
+    read(&view, cx, |app| {
+        assert_eq!(
+            app.sort,
+            Sort {
+                key: SortKey::Bytes,
+                desc: false
+            }
+        );
+        assert_eq!(app.mode_index(), 1);
+    });
+    assert_eq!(
+        shown(cx),
+        ["alpha.bin", "bravo.bin", "mike.bin", "zulu.bin"]
+    );
+}
+
+/// Files of several kinds (with Chinese and numbered names, a Thunder
+/// temporary download, unknown extensions and a folder whose largest type
+/// differs from its own), spread over the age buckets.
+fn color_fixture() -> tempfile::TempDir {
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let root = temp.path();
+    let now = SystemTime::now();
+    let entries = [
+        ("照片_01.jpg", 400_000_usize, 0_u64),
+        ("报告.pdf", 200_000, 15_000),
+        ("下载中.emule.xltd", 800_000, 10),
+        ("样本.xyz", 300_000, 40),
+        ("数据.dat", 50_000, 3_000),
+        ("杂项.qwerty", 100_000, 400),
+        ("表.xlsx", 150_000, 100),
+        ("readme", 200_000, 800),
+        ("包/视频.mp4", 600_000, 60_000),
+        ("包/音乐.mp3", 100_000, 300_000),
+    ];
+    for (name, bytes, minutes) in entries {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(bytes as u64).expect("len");
+        file.set_modified(now - Duration::from_secs(minutes * 60))
+            .expect("mtime");
+    }
+    temp
+}
+
+/// In the file-type view the legend lists what is actually under the
+/// directory on screen (largest first), common kinds keep fixed colours,
+/// unknown extensions get dynamic ones, and a folder takes its dominant
+/// type's colour.
+#[gpui_kit::test]
+fn the_colour_key_lists_the_types_on_screen(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = color_fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    draw(cx);
+    update(&view, cx, |app, cx| app.set_mode(0, cx));
+    draw(cx);
+
+    read(&view, cx, |app| {
+        let labels: Vec<&str> =
+            app.legend.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "迅雷临时",
+                "视频",
+                "图片",
+                "文档",
+                "表格",
+                "音频",
+                ".xyz",
+                ".qwerty",
+                ".dat",
+                "其他"
+            ]
+        );
+        let color = |name: &str| {
+            let crumbs = app
+                .siblings(&[])
+                .0
+                .into_iter()
+                .find(|row| row.name == name)
+                .map_or_else(
+                    || panic!("{name} is not a child"),
+                    |row| vec![row.index],
+                );
+            app.tile_colors.get(&crumbs).copied()
+        };
+        assert_eq!(
+            color("下载中.emule.xltd"),
+            Some(ColorKey::Fixed(FixedKind::ThunderTemp))
+        );
+        assert_eq!(
+            color("照片_01.jpg"),
+            Some(ColorKey::Fixed(FixedKind::Image))
+        );
+        assert_eq!(color("样本.xyz"), Some(ColorKey::Dynamic(0)));
+        assert_eq!(color("杂项.qwerty"), Some(ColorKey::Dynamic(1)));
+        assert_eq!(color("数据.dat"), Some(ColorKey::Dynamic(2)));
+        assert_eq!(color("readme"), Some(ColorKey::Other));
+        // The folder holds more video than audio, so it reads as video.
+        assert_eq!(color("包"), Some(ColorKey::Fixed(FixedKind::Video)));
+        assert_eq!(
+            app.tile_types.get(&vec![
+                app.siblings(&[])
+                    .0
+                    .iter()
+                    .find(|r| r.name == "包")
+                    .unwrap()
+                    .index,
+            ]),
+            Some(&"视频".to_string())
+        );
+    });
+}
+
+/// Name, Size and Files colour by file type; Age uses its eleven minute
+/// buckets. Type colours share one base tone regardless of rank; a focused
+/// legend type brightens and every other type steps back.
+#[gpui_kit::test]
+fn type_and_age_views_colour_by_their_own_scales(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = color_fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    draw(cx);
+
+    // Out of the box: size order, still coloured by file type. Every tile
+    // keeps its type's base tone: no top or tail rank changes the shade.
+    update(&view, cx, |app, _| {
+        assert_eq!(app.mode_index(), 1);
+        let mosaic = app.prepare();
+        let color = |app: &Disktree, name: &str| {
+            let crumbs = app
+                .siblings(&[])
+                .0
+                .into_iter()
+                .find(|row| row.name == name)
+                .map_or_else(
+                    || panic!("{name} is not a child"),
+                    |row| vec![row.index],
+                );
+            app.tile_colors.get(&crumbs).copied()
+        };
+        assert_eq!(
+            color(app, "下载中.emule.xltd"),
+            Some(ColorKey::Fixed(FixedKind::ThunderTemp))
+        );
+        assert_eq!(
+            color(app, "照片_01.jpg"),
+            Some(ColorKey::Fixed(FixedKind::Image))
+        );
+        assert_eq!(color(app, "样本.xyz"), Some(ColorKey::Dynamic(0)));
+        assert_eq!(
+            color(app, "表.xlsx"),
+            Some(ColorKey::Fixed(FixedKind::Spreadsheet))
+        );
+        assert_eq!(color(app, "数据.dat"), Some(ColorKey::Dynamic(2)));
+        assert!(
+            mosaic.tiles.iter().all(|tile| tile.tone == Tone::Normal),
+            "type tiles must keep one base tone regardless of rank"
+        );
+    });
+
+    // Clicking the legend focuses one type: its tiles brighten, every other
+    // type steps back and its label dims. Clicking it again restores all.
+    update(&view, cx, |app, cx| {
+        let image = ColorKey::Fixed(FixedKind::Image);
+        app.toggle_legend_focus(image, cx);
+        assert_eq!(app.legend_focus, Some(image));
+        let mosaic = app.prepare();
+        let mut focused = 0;
+        let mut dimmed = 0;
+        for tile in &mosaic.tiles {
+            if tile.color == image {
+                assert_eq!(tile.tone, Tone::Vivid);
+                focused += 1;
+            } else {
+                assert_eq!(tile.tone, Tone::Deep);
+                dimmed += 1;
+            }
+        }
+        assert!(focused >= 1 && dimmed >= 1);
+        assert!(
+            mosaic
+                .labels
+                .iter()
+                .find(|label| label.text == "照片_01.jpg")
+                .is_some_and(|label| !label.dim)
+        );
+        assert!(
+            mosaic
+                .labels
+                .iter()
+                .find(|label| label.text == "报告.pdf")
+                .is_some_and(|label| label.dim)
+        );
+
+        app.toggle_legend_focus(image, cx);
+        assert_eq!(app.legend_focus, None);
+        let mosaic = app.prepare();
+        assert!(mosaic.tiles.iter().all(|tile| tile.tone == Tone::Normal));
+        assert!(mosaic.labels.iter().all(|label| !label.dim));
+
+        // Clicking blank space outside the mosaic uses the same reset.
+        app.toggle_legend_focus(image, cx);
+        app.clear_legend_focus(cx);
+        assert_eq!(app.legend_focus, None);
+    });
+
+    // Time: all eleven minute buckets, each its own colour. Switching view
+    // also drops any focused legend type.
+    update(&view, cx, |app, cx| {
+        app.toggle_legend_focus(ColorKey::Fixed(FixedKind::Image), cx);
+        assert!(app.legend_focus.is_some());
+        app.set_mode(3, cx);
+        assert_eq!(app.legend_focus, None);
+    });
+    draw(cx);
+    read(&view, cx, |app| {
+        let labels: Vec<(&str, ColorKey)> = app
+            .legend
+            .iter()
+            .map(|item| (item.label.as_str(), item.color))
+            .collect();
+        let expected = [
+            "5 分钟内",
+            "半小时内",
+            "1 小时内",
+            "3 小时内",
+            "12 小时内",
+            "1 天内",
+            "1 周内",
+            "本月",
+            "半年内",
+            "一年内",
+            "更早",
+        ];
+        assert_eq!(app.legend.len(), expected.len());
+        for (index, expected_label) in expected.iter().enumerate() {
+            assert_eq!(
+                labels[index],
+                (*expected_label, ColorKey::Age(index as u8))
+            );
+        }
+        let color = |name: &str| {
+            let crumbs = app
+                .siblings(&[])
+                .0
+                .into_iter()
+                .find(|row| row.name == name)
+                .map_or_else(
+                    || panic!("{name} is not a child"),
+                    |row| vec![row.index],
+                );
+            app.tile_colors.get(&crumbs).copied()
+        };
+        assert_eq!(color("照片_01.jpg"), Some(ColorKey::Age(0)));
+        assert_eq!(color("下载中.emule.xltd"), Some(ColorKey::Age(1)));
+        assert_eq!(color("样本.xyz"), Some(ColorKey::Age(2)));
+        assert_eq!(color("表.xlsx"), Some(ColorKey::Age(3)));
+        assert_eq!(color("杂项.qwerty"), Some(ColorKey::Age(4)));
+        assert_eq!(color("readme"), Some(ColorKey::Age(5)));
+        assert_eq!(color("数据.dat"), Some(ColorKey::Age(6)));
+        assert_eq!(color("报告.pdf"), Some(ColorKey::Age(7)));
+        let folder = app
+            .siblings(&[])
+            .0
+            .into_iter()
+            .find(|row| row.name == "包")
+            .expect("包 is a child")
+            .index;
+        let nested = |name: &str| {
+            let crumbs = app
+                .siblings(&[folder])
+                .0
+                .into_iter()
+                .find(|row| row.name == name)
+                .map_or_else(
+                    || panic!("{name} is not inside 包"),
+                    |row| vec![folder, row.index],
+                );
+            app.tile_colors.get(&crumbs).copied()
+        };
+        assert_eq!(nested("视频.mp4"), Some(ColorKey::Age(8)));
+        assert_eq!(nested("音乐.mp3"), Some(ColorKey::Age(9)));
+    });
+}
+
+/// A busy three-level tree has more directory tiles than the per-frame label
+/// budget. Deep files must still get labels: the budget ranks by the drawn
+/// region (a directory's band, not its whole tile) and skips offscreen tiles
+/// once the view is zoomed in.
+#[gpui_kit::test]
+fn deep_file_labels_survive_a_busy_tree(cx: &mut TestAppContext) {
+    cx.update(gpui_omarchy::init);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    for top in 0..4 {
+        for sub in 0..42 {
+            let dir = temp
+                .path()
+                .join(format!("top{top}"))
+                .join(format!("sub{sub:02}"));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let file = dir.join(format!("深度文件{sub:02}.dat"));
+            std::fs::write(file, vec![b'x'; 2_000]).expect("write");
+        }
+    }
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let labels = update(&view, cx, |app, _| {
+        app.prepare()
+            .labels
+            .into_iter()
+            .map(|label| (label.depth, label.text))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        labels
+            .iter()
+            .any(|(depth, text)| *depth == 2 && text.starts_with("深度文件")),
+        "deep file labels must beat directory bands: {:?}",
+        labels.iter().take(10).collect::<Vec<_>>()
+    );
+
+    let centre = read(&view, cx, |app| {
+        let size = app.treemap_size.get();
+        (size.width.as_f32() / 2.0, size.height.as_f32() / 2.0)
+    });
+    update(&view, cx, |app, cx| {
+        app.zoom_at(centre.0, centre.1, 3.0, false, cx);
+    });
+    let zoomed = update(&view, cx, |app, _| {
+        app.prepare()
+            .labels
+            .into_iter()
+            .map(|label| (label.depth, label.text))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        zoomed
+            .iter()
+            .any(|(depth, text)| *depth == 2 && text.starts_with("深度文件")),
+        "zoomed-in deep files keep their labels: {:?}",
+        zoomed.iter().take(10).collect::<Vec<_>>()
+    );
+    assert!(
+        zoomed.len() <= 150,
+        "the label budget stays bounded: {}",
+        zoomed.len()
+    );
 }

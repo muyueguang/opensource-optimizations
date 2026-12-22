@@ -25,10 +25,9 @@ use gpui_omarchy::{
 
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::palette;
-use crate::state::{
-    ColorMode, Crumb, Disktree, PANEL_REMS, Screen, panel_width,
-};
+use crate::file_times::FileTimes;
+use crate::palette::{self, ColorKey, Tone};
+use crate::state::{ColorMode, Crumb, Disktree, Screen, SortKey, panel_width};
 use crate::treemap_view::{self, Mosaic};
 use crate::ui::{icon, size, space, text};
 use crate::widgets;
@@ -36,6 +35,10 @@ use crate::widgets;
 /// How many marks the review screen lists. Everything above the cap is still
 /// removed; the list only stops being exhaustive, which it says out loud.
 const LIST_LIMIT: usize = 1200;
+
+/// Legend labels sit one step above captions so file types stay readable
+/// without making the mosaic give up much height.
+const LEGEND_TEXT: Rems = Rems(0.8125);
 
 /// The whole window.
 pub fn root(
@@ -469,6 +472,13 @@ fn explore(
         .flex_col()
         .flex_1()
         .min_h_0()
+        // A press on any chrome around the mosaic drops a focused legend
+        // type. The mosaic and legend entries stop propagation themselves.
+        .on_any_mouse_down(cx.listener(
+            |this, _: &MouseDownEvent, _, cx| {
+                this.clear_legend_focus(cx);
+            },
+        ))
         .child(top_bar(app, &theme, window, cx))
         .child(
             div()
@@ -481,12 +491,15 @@ fn explore(
                 // pointer from here, wherever it goes in the window.
                 .on_drag_move(cx.listener(
                     |this, event: &DragMoveEvent<PanelDrag>, window, cx| {
-                        this.panel_rems = panel_width(
+                        let width = panel_width(
                             event.event.position.x.as_f32(),
                             window.viewport_size().width.as_f32(),
                             this.rem,
                         );
-                        cx.notify();
+                        if (width - this.panel_rems).abs() > 1e-4 {
+                            this.drag_panel_to(width);
+                            cx.notify();
+                        }
                     },
                 ))
                 .child(
@@ -1031,7 +1044,7 @@ fn sibling_menu(
                 .py(space::XS)
                 .text_size(text::CAPTION)
                 .text_color(theme.secondary.opacity(0.7))
-                .child(format!("另有 {more} 个更小的项")),
+                .child(format!("另有 {more} 项未列出")),
         );
     }
     panel
@@ -1082,34 +1095,88 @@ fn logo(theme: &Theme) -> Div {
 /// capture them.
 fn view_settings(
     app: &Disktree,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<'_, Disktree>,
 ) -> Div {
     let focus = app.focus.clone();
     let entity = cx.entity().downgrade();
 
+    // Name | Size | Files | Age: one control for what the tiles are ordered
+    // by, what areas measure and what colour says. The segment on carries an
+    // arrow for the end it sorts from; clicking it again turns the arrow
+    // round, and another segment takes its usual end. Plain buttons rather
+    // than a RadioGroup: a group ignores a click on the choice already on,
+    // and that click is the one that flips the order. Like every other
+    // setting, a click hands the keyboard straight back to the treemap.
     let mode = {
-        let entity = entity.clone();
-        let focus = focus.clone();
-        button_group(
-            "mode",
-            vec![
-                ChoiceItem::new("size", "大小"),
-                ChoiceItem::new("files", "文件数"),
-                ChoiceItem::new("age", "时间"),
-            ],
-            Some(app.mode_index()),
-            move |index, window, cx| {
-                let _ = entity.update(cx, |this, cx| this.set_mode(index, cx));
-                window.focus(&focus, cx);
-            },
-            window,
-            cx,
+        let theme = cx.omarchy().clone();
+        let mut group = div()
+            .id("mode-group")
+            .debug_selector(|| "mode-group".into())
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(space::XS)
+            .p(space::XXS)
+            .border_1()
+            .border_color(theme.divider());
+        for (index, key) in SortKey::ALL.into_iter().enumerate() {
+            let label = key.label();
+            let active = app.mode_index() == index;
+            let arrow = if app.sort.desc {
+                "\u{2193}"
+            } else {
+                "\u{2191}"
+            };
+            let mut segment =
+                button(key.id(), "", ButtonVariant::Secondary, cx)
+                    .debug_selector(move || key.id().into())
+                    .accessibility_label(if active {
+                        format!("{label} {arrow}")
+                    } else {
+                        label.to_owned()
+                    })
+                    .selected(active)
+                    .tab_stop(false)
+                    .child(
+                        div()
+                            .text_size(text::BODY)
+                            .text_color(if active {
+                                theme.bright
+                            } else {
+                                theme.foreground
+                            })
+                            .when(active, |this| {
+                                this.font_weight(FontWeight::BOLD)
+                            })
+                            .child(label),
+                    );
+            // The arrow slot is on every segment, not only the active one,
+            // so the segments keep their width and nothing shifts when the
+            // arrow moves.
+            segment = segment.child(
+                div()
+                    .w(icon::SM)
+                    .flex()
+                    .justify_center()
+                    .text_size(text::CAPTION)
+                    .text_color(theme.accent)
+                    .when(active, |this| this.child(arrow)),
+            );
+            group = group.child(segment.on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.pick_sort(index, cx);
+                    window.focus(&this.focus, cx);
+                },
+            )));
+        }
+        with_tooltip(
+            group,
+            "名称、时间：等面积铺；大小、文件数：按数值定面积。\
+             颜色：名称、大小、文件数按文件类型，时间按时间档。\
+             再点当前项切换正序 / 倒序",
         )
-        .w(size::RANKING_CHOICE)
-        // Tighter than a standalone group, so the segmented control shares
-        // the checkboxes' height and centre line.
-        .p(space::XXS)
     };
 
     let check = |on: bool| {
@@ -1632,42 +1699,100 @@ fn shortened_path_columns(path: &str, columns: usize) -> String {
     format!("{front}…{back}")
 }
 
-/// The key to the colours: the categories, or the age ramp in age mode.
-/// Wraps onto a second line rather than losing its trailing entries when the
-/// row runs out of room.
-fn legend(app: &Disktree, theme: &Theme, cx: &App) -> Div {
-    let item = |swatch: Div, label: &'static str| {
+/// The key to the colours: whatever the current view actually shows — the
+/// file types present or the age buckets. Wraps onto a second line rather
+/// than losing its trailing entries when the row runs out of room.
+fn legend(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
+    let focus = app.legend_focus;
+    let focus_active = app.color_mode == ColorMode::Type && focus.is_some();
+    let ground = palette::color_fill(theme, ColorKey::Other, 0);
+    let hatch = cx.omarchy().bright.opacity(0.5);
+    let mut items = vec![
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap(space::XS)
             .flex_shrink_0()
-            .child(swatch)
+            .child(widgets::hatch_swatch(hatch, ground))
             .child(
                 div()
-                    .text_size(text::CAPTION)
-                    .text_color(theme.secondary)
-                    .child(label),
+                    .text_size(LEGEND_TEXT)
+                    .text_color(if focus_active {
+                        theme.secondary.opacity(0.55)
+                    } else {
+                        theme.secondary
+                    })
+                    .child("可回收"),
             )
-    };
-    let ground = palette::category_fill(theme, Category::Other, 0);
-    let hatch = cx.omarchy().bright.opacity(0.5);
-    let mut items = vec![item(widgets::hatch_swatch(hatch, ground), "可回收")];
-    if app.color_mode == ColorMode::Age {
-        for (bucket, (_, label)) in palette::AGE_BUCKETS.iter().enumerate() {
-            items.push(item(
-                widgets::swatch(palette::age_accent(theme, bucket)),
-                label,
-            ));
-        }
-    } else {
-        for category in Category::LEGEND {
-            items.push(item(
-                widgets::swatch(palette::category_accent(theme, category)),
-                category.label(),
-            ));
-        }
+            .into_any_element(),
+    ];
+    for entry in &app.legend {
+        let key = entry.color;
+        let selected = focus == Some(key);
+        let swatch_tone = if focus_active {
+            if selected { Tone::Vivid } else { Tone::Deep }
+        } else {
+            Tone::Normal
+        };
+        let swatch_color = palette::color_accent_toned(theme, key, swatch_tone);
+        let label_color = if selected {
+            theme.bright
+        } else if focus_active {
+            theme.secondary.opacity(0.55)
+        } else {
+            theme.secondary
+        };
+        let tint =
+            palette::color_accent_toned(theme, key, Tone::Normal).opacity(0.20);
+        let slot = key.slot();
+        let clickable = app.color_mode == ColorMode::Type;
+        let item = div()
+            .id(ElementId::Name(format!("legend-{slot}").into()))
+            .debug_selector(move || format!("legend-{slot}"))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(space::XS)
+            .flex_shrink_0()
+            .px(space::XS)
+            .py(px(2.))
+            .rounded(px(5.))
+            .when(selected, |this| this.bg(tint))
+            .when(clickable, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_fill()))
+            })
+            .child(widgets::swatch(swatch_color))
+            .child(
+                div()
+                    .text_size(LEGEND_TEXT)
+                    .text_color(label_color)
+                    .child(entry.label.clone()),
+            );
+        items.push(if clickable {
+            with_tooltip(
+                item
+                    // Keep the press from reaching the explore frame, which
+                    // would clear the focus before this entry toggles it.
+                    .on_any_mouse_down(cx.listener(
+                        |_, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_legend_focus(key, cx);
+                            window.focus(&this.focus, cx);
+                        },
+                    )),
+                "点击只看这一类 · 再点一次或点空白处恢复",
+            )
+            .into_any_element()
+        } else {
+            item.into_any_element()
+        });
     }
     div()
         .flex()
@@ -1675,7 +1800,7 @@ fn legend(app: &Disktree, theme: &Theme, cx: &App) -> Div {
         .flex_wrap()
         .items_center()
         .justify_end()
-        .gap(space::MD)
+        .gap(space::SM)
         .flex_1()
         .min_w_0()
         .children(items)
@@ -1716,7 +1841,7 @@ fn side_panel(
         .on_drag(PanelDrag, |_, _, _, cx| cx.new(|_| NoGhost))
         .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
             if event.click_count() >= 2 {
-                this.panel_rems = PANEL_REMS;
+                this.reset_panel_width();
                 cx.notify();
             }
         }));
@@ -1797,6 +1922,18 @@ fn selection_section(
     let covered_by = marks_ancestor(app, path.as_deref());
     let is_current_root = target == app.crumbs;
     let highlight = palette::highlight(theme);
+    let identity_color = app.tile_colors.get(&target).map_or_else(
+        || palette::category_accent(theme, node.category),
+        |&key| palette::color_accent(theme, key),
+    );
+    let type_label =
+        app.tile_types.get(&target).cloned().unwrap_or_else(|| {
+            if node.is_dir() {
+                "文件夹".to_string()
+            } else {
+                crate::file_kinds::describe(&node.name)
+            }
+        });
 
     let identity = div()
         .flex()
@@ -1815,7 +1952,7 @@ fn selection_section(
                         .flex_shrink_0()
                         .w(space::XS)
                         .h(text::HEADING)
-                        .bg(palette::category_accent(theme, node.category)),
+                        .bg(identity_color),
                 )
                 .child(
                     div()
@@ -1880,12 +2017,22 @@ fn selection_section(
             cx,
         )
     } else {
-        let kind = node.reclaim.map_or_else(
-            || node.category.label().to_string(),
-            |reason| {
-                format!("{} \u{00b7} {}", node.category.label(), reason.label())
-            },
-        );
+        let kind = {
+            let base = if node.is_dir() {
+                if type_label == "文件夹" {
+                    type_label
+                } else {
+                    format!("文件夹 · {type_label}")
+                }
+            } else {
+                type_label
+            };
+            if let Some(reason) = node.reclaim {
+                format!("{base} \u{00b7} {}", reason.label())
+            } else {
+                base
+            }
+        };
         widgets::figure("类别", kind, theme.bright, cx)
     };
     let grid = div()
@@ -2635,15 +2782,16 @@ fn scrollbar(
 /// crowding the numbers.
 fn key_bar(app: &Disktree, theme: &Theme, cx: &App) -> Div {
     // Most useful first, so a narrow window wraps the least useful.
-    let hints: [(&str, &str); 12] = [
+    let hints: [(&str, &str); 13] = [
         ("space", "标记"),
         ("enter", "进入"),
+        ("ctrl+滚轮", "进出"),
         ("\u{232b}", "上一级"),
         ("c", "复查"),
         ("hjkl", "移动"),
         ("/", "过滤"),
         ("[ ]", "层数"),
-        ("t", "模式"),
+        ("t", "排序"),
         ("0", "重置"),
         ("v", "磁盘"),
         ("r", "重扫当前"),
@@ -3696,7 +3844,9 @@ pub fn cursor_tooltip(
 ) -> Option<Div> {
     // Placement is in pixels because the pointer is; the card's own size and
     // gaps come from the rem scale so they follow interface zoom.
-    const HEIGHT_REMS: f32 = 6.5;
+    // Sized for the tallest card (counts plus four time rows), so flipping
+    // above the pointer never leaves it hanging off the window.
+    const HEIGHT_REMS: f32 = 12.0;
     let rem = window.rem_size().as_f32();
     let width = size::TOOLTIP.0 * rem;
     let height = HEIGHT_REMS * rem;
@@ -3803,7 +3953,8 @@ pub fn hover_tooltip(app: &Disktree, cx: &gpui_kit::App) -> Option<Div> {
 }
 
 /// What is known about the node at `crumbs`, as a card: name, path, size and
-/// share, counts, and badges, with `keys` for what can be done from there.
+/// share, counts, file times, and badges, with `keys` for what can be done
+/// from there. A file has no directory counts, so that row is omitted for it.
 fn node_card(
     app: &Disktree,
     crumbs: &[usize],
@@ -3818,6 +3969,49 @@ fn node_card(
     let marked = path.as_deref().is_some_and(|path| app.marks.contains(path));
     let hidden = node.name.starts_with('.');
     let covered = marks_ancestor(app, path.as_deref());
+    let times = path
+        .as_deref()
+        .map_or_else(FileTimes::default, |path| app.file_times(path));
+    let modified = times
+        .modified
+        .or_else(|| (node.modified > 0).then_some(node.modified));
+    let counts = node.is_dir().then(|| {
+        let subdirs = node.dirs.saturating_sub(1);
+        let subdir_text = if subdirs == 0 {
+            "无子目录".to_string()
+        } else {
+            format!("{} 个子目录", widgets::human_count(u64::from(subdirs)))
+        };
+        div()
+            .text_size(text::CAPTION)
+            .text_color(theme.secondary)
+            .child(format!(
+                "{} 个文件 \u{00b7} {} \u{00b7} {} 直属",
+                widgets::human_count(node.files),
+                subdir_text,
+                human_bytes(node.own_bytes())
+            ))
+    });
+    let time_row = |label: &str, value: String| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(space::MD)
+            .child(
+                div()
+                    .text_size(text::CAPTION)
+                    .text_color(theme.secondary)
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(text::CAPTION)
+                    .text_color(theme.foreground)
+                    .child(value),
+            )
+    };
 
     let mut tip = div()
         .flex()
@@ -3881,20 +4075,10 @@ fn node_card(
                         .child(widgets::percent(node.bytes, parent_value)),
                 ),
         )
-        .child(
-            div()
-                .text_size(text::CAPTION)
-                .text_color(theme.secondary)
-                .child(format!(
-                    "{} 个文件 \u{00b7} {} 个目录 \u{00b7} {} 直属",
-                    widgets::human_count(node.files),
-                    widgets::human_count(
-                        u64::from(node.dirs)
-                            .saturating_sub(u64::from(node.is_dir()))
-                    ),
-                    human_bytes(node.own_bytes())
-                )),
-        );
+        .children(counts)
+        .child(time_row("创建时间", FileTimes::label(times.created)))
+        .child(time_row("修改时间", FileTimes::label(modified)))
+        .child(time_row("访问时间", FileTimes::label(times.accessed)));
 
     let mut badges = div().flex().flex_row().gap(space::XS).flex_wrap();
     if hidden {
@@ -3957,18 +4141,20 @@ fn help_overlay(
         ("双击", "文件用默认程序打开；文件夹照常进入"),
         ("双击 +N 项", "合并块：打开它合并的第一项，文件夹则进入"),
         ("enter", "进入该目录（任意层级）"),
-        ("\u{232b} / esc", "返回上一级目录"),
+        ("esc", "有选中项时先取消选中，再按下则返回上一级"),
+        ("\u{232b}", "返回上一级目录"),
         ("alt \u{2190} / \u{2192}", "后退或前进，鼠标侧键同样可用"),
         ("\u{2190} \u{2191} \u{2193} \u{2192}", "在本层色块之间移动"),
-        ("tab", "跳到下一个更大的同级项"),
-        ("scroll", "朝某个目录缩放并进入；到底后上滚退回上一层"),
+        ("tab", "按当前排序跳到下一个同级项"),
+        ("scroll", "放大或缩小视图，不进门也不出门"),
+        ("ctrl-scroll", "按指针所在目录进出，选中项不参与"),
         ("shift-scroll", "平移放大后的视图"),
         ("[ / ]", "减少或增加一次绘制的层数"),
         ("- / = / 0", "放大、缩小或重置视图"),
         (MODIFIER_ZOOM, "界面缩放"),
         ("/", "按名称过滤：仅匹配项保留颜色；enter 只显示它们"),
         ("c", "复查已标记清单"),
-        ("t", "大小、文件数或时间：面积与颜色代表什么"),
+        ("t", "名称、大小、文件数或时间：切换排序与面积"),
         ("r", "重扫当前目录"),
         ("shift+r", "从扫描根重扫（整盘）"),
         ("esc", "停止进行中的扫描"),

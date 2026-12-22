@@ -6,7 +6,7 @@
 
 - 上游仓库：<https://github.com/tobi/disktree>
 - 上游版本：`v0.11.0`（[发布页](https://github.com/tobi/disktree/releases/tag/v0.11.0)）
-- 本版：`0.11.0-zh-cn.7`（本地待发布）；上一版 `.6` [已发布](https://github.com/muyueguang/opensource-optimizations/releases/tag/v0.11.0-zh-cn.6)
+- 本版：`0.11.0-zh-cn.7`（[已发布](https://github.com/muyueguang/opensource-optimizations/releases/tag/v0.11.0-zh-cn.7)）；上一版 `.6` [已发布](https://github.com/muyueguang/opensource-optimizations/releases/tag/v0.11.0-zh-cn.6)
 - 平台：Windows x86_64（单文件免安装 exe）
 
 ![主界面](docs/截图-主界面.png)
@@ -27,9 +27,9 @@ DiskTree 把一块磁盘或一个目录画成矩形树图，块的大小代表�
 
 ### 体验改进
 
-- **记住上次打开的目录**：关闭再打开，回到上次停留的那一层，而不是每次从用户目录开始。记录文件在 exe 旁边 `last-root.txt`（一行纯文本），整个文件夹搬走记忆跟着走；目录不可写时回退到 `%APPDATA%\disktree\last-root.txt`。
+- **记住上次打开的目录**：关闭再打开，回到上次停留的那一层，而不是每次从用户目录开始。记录在 exe 旁边 `settings.txt`（`last_root=` / `recent_root=` / `panel_rems=`，旧 `last-root.txt` / `recent-roots.txt` 首次运行自动迁移并保留），整个文件夹搬走记忆跟着走；目录不可写时回退到 `%APPDATA%\disktree\settings.txt`。
 - **双击文件用默认程序打开**：双击色块里的文件（mp4、txt、文档）直接交给系统打开，不必先开资源管理器再点一次；双击文件夹仍是进入该目录。
-- **滚轮向上能退出最外层**：在记忆目录处继续上滚，会接着向上扫描并退回上一层，一直可以回到盘符，不再卡在扫描根。
+- **滚轮只缩放，`ctrl` + 滚轮一层一格进出**：滚轮上下只放大或缩小视图（每格 ×1.25，上限 10×）；按住 `ctrl` 上滚时，鼠标停在哪个目录范围内（包括该目录内的文件）就进入该目录一层；鼠标在扫描根直属文件、空白处或树图外时不动作；按住 `ctrl` 下滚退回一层（可一路退到盘符）。选中项不参与 `ctrl` + 滚轮导航，但点击/键盘选中、右侧栏和 `enter` 进入保持原样；`esc` 有选中项时先取消选中。
 - **面包屑长目录名中间省略**：超长目录名保留首尾，完整路径在右侧栏和悬停提示里。
 - **常驻滚动条**：右侧栏列表和帮助浮层的滚动条常驻显示、可直接拖动，内容装得下时不出现，宽度固定不挤文字。
 - **帮助浮层宽窗口两列**：窗口够宽时 30 条按键说明排成左右两列，一屏看全。
@@ -45,6 +45,13 @@ DiskTree 把一块磁盘或一个目录画成矩形树图，块的大小代表�
 - **合并块能打开首项**：文件数超过 96 时，尾巴并成左边那块「`+N 项`」；双击它会打开被合并部分里排第一的那一项（文件交给默认程序，文件夹进入），单击选中后按 `enter` 同样有效。
 - **合并块面积上限 25%**：合并块最多占当前这一层 25%（`min(真实占比, 25%)`，只压不撑），文件特别多的目录不再把已画出的 96 格挤成细条；本身占比不到 25% 的合并块面积不变。
 - **删除后留在原目录**：在子目录里标记删除子项，点「完成」或「继续」后视图停在原目录，不再整盘重扫跳回扫描根。
+- **四段排序控件**：视图设置条「名称｜大小｜文件数｜时间」，点一段切换主排序，再点当前项切换正序 / 倒序（↑ / ↓）；名称、时间等面积铺开，大小、文件数按数值定面积；`t` 键循环切换四种主排序。排序只改变顺序与面积，不改变文件类型颜色。
+- **按文件类型配色与图例**：图片、视频、音频、文档、表格、演示、压缩包、程序、代码、字体、迅雷临时（`.emule.xltd` 与 `.xltd`）、临时文件 12 类固定色相，未知扩展动态补色（最多 6 个），无扩展名归「其他」；图例列出当前目录实际出现的类型（12 类固定类型不再只取前 8）；目录块取目录内占比最大的类型，右侧「类别」显示文件类型或「文件夹 · 类型」。图例字号 13px、项间距 8px。
+- **配色规则（2026-12-22 定稿）**：名称、大小、文件数一律按文件类型配色（不再按大小分档），同一类型统一使用低饱和护眼基础色，不再按父目录内排序名次分三段明暗；时间排序按 11 个分钟级档位（5 分钟内 / 半小时内 / 1 小时内 / 3 小时内 / 12 小时内 / 1 天内 / 1 周内 / 本月 / 半年内 / 一年内 / 更早）；所有填充色保留对比度兜底（≥ 4.5:1）。
+- **图例点击聚焦**：类型视图下点击图例中的某一类型，这类色块提亮、其余类型退成中性暖灰；再点同一项，或点击树图外空白处恢复默认色。切换视图、目录、排序或重扫会自动清除聚焦；时间视图不参与图例聚焦。
+- **悬浮卡片与侧栏**：文件不再显示「0 个目录」，文件夹显示「文件 / 子目录 / 直属」计数；新增「创建时间 / 修改时间 / 访问时间」三行；右侧「选中项」默认最窄 17 rem，可拖 17–44 rem 并自动记住宽度，双击分隔条复位 17 rem。
+- **格子文字居中、换行与缩放**：文件名与大小在格子内水平+垂直居中，长文件名按块内可用宽高自动换行；字号、行距与内边距随视图缩放同比放大并封顶 3×（1×→2×→3×，`MAX_LABEL_ZOOM = 3.0`）；1× 下因块太小而隐藏文字的小块，放大到足够屏幕尺寸后也会显示文字。
+- **深度 3 文件名字可见**：每帧 150 条标签按实际绘制区域排序（目录只计顶部标题带，不再以整块面积挤占配额）并裁剪屏幕外标签；目录较深、目录数超过配额时深层文件名仍能显示。1× 下宽度不足约 54 逻辑 px 的小块仍按规则不显示文字，放大后出现。
 
 ### 资源管理器右键菜单
 
@@ -77,7 +84,7 @@ DiskTree 把一块磁盘或一个目录画成矩形树图，块的大小代表�
 - 便携版：到 [Releases](https://github.com/muyueguang/opensource-optimizations/releases) 页下载 `disktree-0.11.0-zh-cn-x86_64-windows.zip`，解压双击 `disktree.exe`，无需安装，不需要管理员权限。仓库里只放源码和文档，不放编译产物。
 - 首次启动扫描当前用户目录；之后回到上次停留的目录。
 - 常用按键与说明见 [`docs/使用说明.txt`](docs/使用说明.txt)，完整变更见 [`docs/发行说明-0.11.0-zh-cn.7.md`](docs/发行说明-0.11.0-zh-cn.7.md)。
-- 想回到用户目录启动：删掉 exe 旁边的 `last-root.txt`。
+- 想回到用户目录启动：删掉 exe 旁边 `settings.txt` 里的 `last_root=` 行（或删掉整个 `settings.txt`）。
 
 ## 从源码构建
 
@@ -91,7 +98,7 @@ cargo build --release -p disktree-app
 自检：
 
 ```bash
-cargo test --release      # 97 + 160 + 3 全绿
+cargo test --release      # 139 + 161 + 3 全绿（core 另有 1 项上游 ignore）
 cargo xtask lint          # rustfmt --check + clippy -D warnings
 ```
 
@@ -101,20 +108,26 @@ cargo xtask lint          # rustfmt --check + clippy -D warnings
 
 | 文件 | 改动 |
 | --- | --- |
-| `crates/disktree-app/src/views.rs` | 界面文案、帮助浮层两列、小窗口折行、侧栏紧凑布局、面包屑省略 |
-| `crates/disktree-app/src/state.rs` | 界面文案、双击打开文件、滚轮退出最外层、记忆目录、滚动句柄 |
-| `crates/disktree-app/src/location.rs` | 新增：上次目录的读写与回退 |
+| `crates/disktree-app/src/views.rs` | 界面文案、帮助浮层两列、小窗口折行、侧栏紧凑布局、面包屑省略、动态图例（可点击聚焦，字号 13px / 项间距 8px）、选中项类别与颜色显示 |
+| `crates/disktree-app/src/state.rs` | 界面文案、双击打开文件、记忆目录、滚动句柄、实时监视接线、四段排序与文件类型/时间档配色状态、缩放上限 10×；`ctrl` + 滚轮只按鼠标悬停目录进出（`step_in` 只取 `step_target`），选中项不参与滚轮导航但保留侧栏与 `enter`；新增 `legend_focus` / `toggle_legend_focus` / `clear_legend_focus`；侧栏宽度 17–44 rem 拖动记忆与悬浮时间缓存；标签准入按屏幕空间、按实际绘制区域排序并裁剪屏幕外标签 |
+| `crates/disktree-app/src/file_kinds.rs` | 新增：12 类固定文件类型识别（含 `.emule.xltd` / `.xltd` 迅雷临时）、类别文案与排序键 |
+| `crates/disktree-app/src/file_times.rs` | 新增：读取创建 / 修改 / 访问时间并格式化为本地时间，缺失显示「未知」 |
+| `crates/disktree-app/src/palette.rs` | 固定类型 / 未知扩展动态色 / 时间 11 个分钟档位（共 30 槽）与低饱和护眼色盘、对比度兜底；`Tone` 仅用于图例聚焦与时间年龄梯度 |
+| `crates/disktree-app/src/treemap_view.rs` | 色块与顶层目录条按 `ColorKey` 取低饱和基础色；图例聚焦时选中类型提亮、其余类型退成中性暖灰；文字重写为水平+垂直居中、长文件名自动换行、字号随缩放放大封顶 3× |
+| `crates/disktree-app/src/watch.rs` | 新增：`notify` 7 当前层实时文件监视（400 毫秒去抖） |
+| `crates/disktree-app/src/location.rs` | 单一 `settings.txt`：上次目录、最近打开目录（去重/上限 10/失效剔除）、侧栏宽度记忆；旧 `last-root.txt` / `recent-roots.txt` 自动迁移 |
 | `crates/disktree-app/src/ui.rs` | 字号与尺寸常量、帮助卡片宽度 |
 | `crates/disktree-app/src/main.rs` | 默认窗口尺寸、`--remember` 参数、模块注册 |
-| `crates/disktree-app/src/build.rs` | exe 图标与版本资源（产品名、版本、版权） |
-| `crates/disktree-app/src/tests.rs` | 界面断言改为中文，新增滚轮退出与目录记忆测试 |
+| `crates/disktree-app/build.rs` | exe 图标与版本资源（产品名、版本、版权） |
+| `crates/disktree-app/src/tests.rs` | 界面断言改为中文，新增滚轮/目录记忆/实时监视/合并块/排序/配色/图例聚焦/文字换行与深度标签等测试（含 3 条 `ctrl` + 滚轮悬停优先用例） |
+| `crates/disktree-core/src/treemap.rs` | 展示布局：合并块记录首项、面积上限 25%（不涉及扫描/统计/删除核心） |
 | `scripts/注册右键菜单.ps1`、`scripts/取消右键菜单.ps1` | 新增：给文件夹／盘符／空白处挂「通过 DiskTree 打开」，只写 HKCU，可撤销 |
 
 上游原始的英文 `README` 保留为 [`README.upstream.md`](README.upstream.md)，未经修改。
 
 ## 已知问题
 
-- `last-root.txt` 只读回退（软件放在 Program Files 等不可写目录时改存 `%APPDATA%`）逻辑完备，但尚未在真实只读目录长期验证。
+- `settings.txt` 只读回退（软件放在 Program Files 等不可写目录时改存 `%APPDATA%`）逻辑完备，但尚未在真实只读目录长期验证。
 - 帮助浮层的两列切换阈值按逻辑像素判断（≥ 1060px），125% 缩放下 1440 物理像素即进入两列；更窄的窗口维持单列并内部滚动。
 
 ## 许可证与致谢

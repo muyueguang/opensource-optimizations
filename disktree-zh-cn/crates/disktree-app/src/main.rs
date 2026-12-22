@@ -13,6 +13,8 @@
 
 mod app_menu;
 mod appearance;
+mod file_kinds;
+mod file_times;
 mod git;
 mod location;
 mod marks;
@@ -111,6 +113,7 @@ fn run() -> Result<()> {
     // here" row is what was on disk when this run started, not the root this
     // run opens.
     let stopped_at = location::load();
+    let saved_panel = location::load_panel_rems();
     // Before the window exists, so the next launch starts where this one
     // does even if it is killed from the task manager.
     if args.remember {
@@ -207,6 +210,9 @@ fn run() -> Result<()> {
                             );
                             app.power_choice = args.power;
                             app.last_session.clone_from(&stopped_at);
+                            if let Some(rems) = saved_panel {
+                                app.panel_rems = state::clamp_panel_rems(rems);
+                            }
                             app
                         })
                     },

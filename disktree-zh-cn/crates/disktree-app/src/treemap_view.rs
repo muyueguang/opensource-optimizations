@@ -14,16 +14,15 @@ use std::rc::Rc;
 use disktree_core::treemap::Rect;
 use gpui_kit::{
     App, Bounds, ContentMask, Context, Corners, Edges, Font, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, Pixels, Point, ScrollWheelEvent, SharedString, Size,
-    StatefulInteractiveElement as _, Styled, TextAlign, TextRun, Window,
-    canvas, div, pattern_slash, px, quad,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    ScrollWheelEvent, ShapedLine, SharedString, Size,
+    StatefulInteractiveElement as _, Styled, TextAlign, TextRun, TruncateFrom,
+    Window, WrappedLine, canvas, div, pattern_slash, px, quad,
 };
 use gpui_omarchy::{ActiveTheme, Theme};
 
-use disktree_core::classify::Category;
-
-use crate::palette;
+use crate::palette::{self, ColorKey, Tone};
 use crate::state::{Disktree, Filtered, Label, View};
 
 /// How one tile should be drawn, resolved before the paint callback runs so
@@ -34,10 +33,11 @@ pub struct TileDeco {
     pub rect: Rect,
     /// Nesting depth in this view; `0` is the first level.
     pub depth: u32,
-    /// What kind of data it is: the hue.
-    pub category: Category,
-    /// In age mode, which [`palette::AGE_BUCKETS`] entry it falls in.
-    pub age_bucket: Option<usize>,
+    /// What its colour says: file type or age bucket.
+    pub color: ColorKey,
+    /// The colour's tone for this frame: base, focused, or stepped back while
+    /// another legend type is focused.
+    pub tone: Tone,
     /// Its space can be had back: hatched.
     pub reclaimable: bool,
     /// How it stands against the find text.
@@ -73,8 +73,6 @@ pub fn mosaic(
 
     let colors = Colors::new(&theme);
     let font = theme.font.clone();
-    let name_size = rem_px(0.75, rem);
-    let size_size = rem_px(0.6875, rem);
 
     let Mosaic {
         tiles,
@@ -106,8 +104,19 @@ pub fn mosaic(
         // `MouseButton::Navigate`, and a per-button registration would have
         // to be repeated for each.
         .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+            // The mosaic owns its presses (selection and empty-ground
+            // reset); they must not reach the explore frame's blank-click
+            // handler as well.
+            cx.stop_propagation();
             this.on_mouse_down(event, cx);
         }))
+        // The middle button is both a pan (held and moved) and a mark (tapped),
+        // so which one it was is only known when it comes back up.
+        .on_mouse_up(MouseButton::Middle, cx.listener(
+            |this, event: &MouseUpEvent, _, cx| {
+                this.on_mouse_up(event, cx);
+            },
+        ))
         .on_scroll_wheel(cx.listener(
             |this, event: &ScrollWheelEvent, _, cx| {
                 this.on_scroll_wheel(event, cx);
@@ -129,8 +138,7 @@ pub fn mosaic(
                 move |bounds, _, window, cx| {
                     paint_tiles(&tiles, bounds, view, &colors, window);
                     paint_labels(
-                        &labels, bounds, view, &colors, &font, name_size,
-                        size_size, window, cx,
+                        &labels, bounds, view, &colors, &font, rem, window, cx,
                     );
                 },
             )
@@ -149,12 +157,10 @@ struct Colors {
     marked_label: Hsla,
     warning: Hsla,
     hatch: Hsla,
-    /// Fills per category, then per depth.
-    fill: Vec<[Hsla; DEPTHS]>,
-    /// The strip over a top-level directory, per category.
-    strip: Vec<Hsla>,
-    /// Fills per age bucket, then per depth.
-    age: Vec<[Hsla; DEPTHS]>,
+    /// Fills per colour ladder slot, then per tone, then per depth.
+    fill: Vec<[[Hsla; DEPTHS]; 3]>,
+    /// The strip over a top-level tile, per colour ladder slot and tone.
+    strip: Vec<[Hsla; 3]>,
     marked_fill: Hsla,
     /// The surface a filtered-out fill steps back toward.
     inset: Hsla,
@@ -162,26 +168,6 @@ struct Colors {
 
 /// Depth steps a fill distinguishes; deeper clamps.
 const DEPTHS: usize = 5;
-
-/// Every category, in the order [`category_index`] numbers them.
-const CATEGORIES: [Category; 9] = [
-    Category::Code,
-    Category::AgentScratch,
-    Category::Toolchain,
-    Category::Synced,
-    Category::Git,
-    Category::Media,
-    Category::Documents,
-    Category::Cache,
-    Category::Other,
-];
-
-fn category_index(category: Category) -> usize {
-    CATEGORIES
-        .iter()
-        .position(|&known| known == category)
-        .unwrap_or(CATEGORIES.len() - 1)
-}
 
 impl Colors {
     fn new(theme: &Theme) -> Self {
@@ -200,21 +186,22 @@ impl Colors {
             marked_label: theme.danger,
             warning: theme.warning,
             hatch: palette::hatch(theme),
-            fill: CATEGORIES
-                .iter()
-                .map(|&category| {
-                    ladder(&|depth| {
-                        palette::category_fill(theme, category, depth)
+            fill: (0..ColorKey::SLOTS)
+                .map(|slot| {
+                    Tone::ALL.map(|tone| {
+                        ladder(&|depth| {
+                            palette::color_fill_slot_toned(
+                                theme, slot, tone, depth,
+                            )
+                        })
                     })
                 })
                 .collect(),
-            strip: CATEGORIES
-                .iter()
-                .map(|&category| palette::category_accent(theme, category))
-                .collect(),
-            age: (0..palette::AGE_BUCKETS.len())
-                .map(|bucket| {
-                    ladder(&|depth| palette::age_fill(theme, bucket, depth))
+            strip: (0..ColorKey::SLOTS)
+                .map(|slot| {
+                    Tone::ALL.map(|tone| {
+                        palette::color_accent_slot_toned(theme, slot, tone)
+                    })
                 })
                 .collect(),
             marked_fill: palette::mix(theme.inset, theme.danger, 0.16),
@@ -228,10 +215,7 @@ impl Colors {
             return self.marked_fill;
         }
         let depth = (tile.depth as usize).min(DEPTHS - 1);
-        let fill = match tile.age_bucket {
-            Some(bucket) => self.age[bucket.min(self.age.len() - 1)][depth],
-            None => self.fill[category_index(tile.category)][depth],
-        };
+        let fill = self.fill[tile.color.slot()][tile.tone.index()][depth];
         // Only what matches keeps its colour; a directory holding matches
         // steps back less, so the way to them stays readable.
         match tile.filtered {
@@ -297,12 +281,9 @@ fn paint_tiles(
             ));
         }
 
-        // A top-level directory carries a thin strip of its colour, so the
-        // first level of structure reads before any detail.
-        if tile.depth == 0
-            && tile.age_bucket.is_none()
-            && tile.filtered != Filtered::Out
-        {
+        // A top-level tile carries a thin strip of its colour, so the first
+        // level of structure reads before any detail.
+        if tile.depth == 0 && tile.filtered != Filtered::Out {
             let strip = Bounds::new(
                 quad_bounds.origin,
                 Size::new(
@@ -313,7 +294,7 @@ fn paint_tiles(
             window.paint_quad(quad(
                 strip,
                 Corners::default(),
-                colors.strip[category_index(tile.category)],
+                colors.strip[tile.color.slot()][tile.tone.index()],
                 none,
                 colors.hover_border,
                 solid,
@@ -381,6 +362,315 @@ fn snap(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
     )
 }
 
+/// Type stops growing past this zoom so higher magnification reveals more
+/// text inside a tile instead of only enlarging a single truncated line.
+const MAX_LABEL_ZOOM: f32 = 3.0;
+
+/// Type sizes and spacing for tile text at one view zoom step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LabelMetrics {
+    name: Pixels,
+    size: Pixels,
+    name_line: Pixels,
+    size_line: Pixels,
+    pad: Pixels,
+    edge: Pixels,
+    gap: Pixels,
+}
+
+fn label_metrics(rem: Pixels, scale: f32) -> LabelMetrics {
+    let zoom = scale.clamp(1.0, MAX_LABEL_ZOOM);
+    let name = rem_px(0.75, rem) * zoom;
+    let size = rem_px(0.6875, rem) * zoom;
+    LabelMetrics {
+        name,
+        size,
+        name_line: name * 1.35,
+        size_line: size * 1.35,
+        pad: name * 0.42,
+        edge: name * 0.25,
+        gap: name * 0.55,
+    }
+}
+
+const fn centred(container: f32, content: f32) -> f32 {
+    (container - content) * 0.5
+}
+
+fn max_name_lines(avail: f32, name_line: f32, size_line: Option<f32>) -> usize {
+    let room = avail - size_line.unwrap_or(0.0);
+    if room < name_line {
+        1
+    } else {
+        ((room / name_line).floor() as usize).max(1)
+    }
+}
+
+struct LabelStyle {
+    metrics: LabelMetrics,
+    name_run: TextRun,
+    size_run: TextRun,
+}
+
+fn shape_fitted_line(
+    text: &str,
+    font_size: Pixels,
+    run: &TextRun,
+    max_width: Pixels,
+    window: &Window,
+    cx: &App,
+) -> ShapedLine {
+    let runs = std::slice::from_ref(run);
+    let (fitted, fitted_runs) = cx
+        .text_system()
+        .line_wrapper(run.font.clone(), font_size)
+        .truncate_wrapped_line(
+            SharedString::from(text.to_string()),
+            max_width,
+            1,
+            "…",
+            runs,
+            TruncateFrom::End,
+        );
+    window
+        .text_system()
+        .shape_line(fitted, font_size, &fitted_runs, None)
+}
+
+fn shape_fitted_wrapped(
+    text: &str,
+    style: &LabelStyle,
+    max_width: Pixels,
+    max_lines: usize,
+    window: &Window,
+    cx: &App,
+) -> Option<WrappedLine> {
+    let runs = std::slice::from_ref(&style.name_run);
+    let (fitted, fitted_runs) = cx
+        .text_system()
+        .line_wrapper(style.name_run.font.clone(), style.metrics.name)
+        .truncate_wrapped_line(
+            SharedString::from(text.to_string()),
+            max_width,
+            max_lines,
+            "…",
+            runs,
+            TruncateFrom::End,
+        );
+    window
+        .text_system()
+        .shape_text(
+            fitted,
+            style.metrics.name,
+            &fitted_runs,
+            Some(max_width),
+            None,
+        )
+        .ok()?
+        .into_iter()
+        .next()
+}
+
+fn paint_header_label(
+    label: &Label,
+    mask: Bounds<Pixels>,
+    style: &LabelStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let metrics = style.metrics;
+    let inner_w = (mask.size.width - metrics.pad * 2.0).max(px(0.));
+    if inner_w <= px(0.) {
+        return;
+    }
+    let inner_x = mask.origin.x + metrics.pad;
+    let name = shape_fitted_line(
+        &label.text,
+        metrics.name,
+        &style.name_run,
+        inner_w,
+        window,
+        cx,
+    );
+    let mut group_w = name.width();
+    let mut size = None;
+    if !label.size_text.is_empty() {
+        let room = inner_w - group_w - metrics.gap;
+        if room >= metrics.size * 3.0 {
+            let line = shape_fitted_line(
+                &label.size_text,
+                metrics.size,
+                &style.size_run,
+                room,
+                window,
+                cx,
+            );
+            group_w = group_w + metrics.gap + line.width();
+            size = Some(line);
+        }
+    }
+    let left =
+        inner_x + px(centred(inner_w.as_f32(), group_w.as_f32()).max(0.0));
+    let top = mask.origin.y
+        + px(
+            centred(mask.size.height.as_f32(), metrics.name_line.as_f32())
+                .max(0.0),
+        );
+    let _ = name.paint(
+        Point::new(left, top),
+        metrics.name_line,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+    if let Some(size) = size {
+        let size_x = left + name.width() + metrics.gap;
+        let baseline = top
+            + ((name.ascent - name.descent) - (size.ascent - size.descent))
+                * 0.5;
+        let _ = size.paint(
+            Point::new(size_x, baseline),
+            metrics.name_line,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+}
+
+fn paint_tile_label(
+    label: &Label,
+    mask: Bounds<Pixels>,
+    style: &LabelStyle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let metrics = style.metrics;
+    let inner_x = mask.origin.x + metrics.pad;
+    let inner_w = (mask.size.width - metrics.pad * 2.0).max(px(0.));
+    let inner_y = mask.origin.y + metrics.edge;
+    let inner_h = (mask.size.height - metrics.edge * 2.0).max(px(0.));
+    if inner_w <= px(0.) || inner_h <= px(0.) {
+        return;
+    }
+    let has_size = !label.size_text.is_empty();
+    let stack_size = has_size
+        && inner_h.as_f32()
+            >= metrics.name_line.as_f32() + metrics.size_line.as_f32();
+    if stack_size {
+        let max_lines = max_name_lines(
+            inner_h.as_f32(),
+            metrics.name_line.as_f32(),
+            Some(metrics.size_line.as_f32()),
+        );
+        let Some(name) = shape_fitted_wrapped(
+            &label.text,
+            style,
+            inner_w,
+            max_lines,
+            window,
+            cx,
+        ) else {
+            return;
+        };
+        let lines = name.wrap_boundaries().len() + 1;
+        let name_h = metrics.name_line * lines as f32;
+        let total_h = name_h + metrics.size_line;
+        let top =
+            inner_y + px(centred(inner_h.as_f32(), total_h.as_f32()).max(0.0));
+        let _ = name.paint(
+            Point::new(inner_x, top),
+            metrics.name_line,
+            TextAlign::Center,
+            Some(Bounds::new(
+                Point::new(inner_x, top),
+                Size::new(inner_w, name_h),
+            )),
+            window,
+            cx,
+        );
+        let size = shape_fitted_line(
+            &label.size_text,
+            metrics.size,
+            &style.size_run,
+            inner_w,
+            window,
+            cx,
+        );
+        let _ = size.paint(
+            Point::new(inner_x, top + name_h),
+            metrics.size_line,
+            TextAlign::Center,
+            Some(inner_w),
+            window,
+            cx,
+        );
+        return;
+    }
+
+    let name = shape_fitted_line(
+        &label.text,
+        metrics.name,
+        &style.name_run,
+        inner_w,
+        window,
+        cx,
+    );
+    if has_size {
+        let size = shape_fitted_line(
+            &label.size_text,
+            metrics.size,
+            &style.size_run,
+            inner_w,
+            window,
+            cx,
+        );
+        let row_w = name.width() + metrics.gap + size.width();
+        if row_w <= inner_w {
+            let left = inner_x
+                + px(centred(inner_w.as_f32(), row_w.as_f32()).max(0.0));
+            let top = inner_y
+                + px(centred(inner_h.as_f32(), metrics.name_line.as_f32())
+                    .max(0.0));
+            let _ = name.paint(
+                Point::new(left, top),
+                metrics.name_line,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            let size_x = left + name.width() + metrics.gap;
+            let baseline = top
+                + ((name.ascent - name.descent) - (size.ascent - size.descent))
+                    * 0.5;
+            let _ = size.paint(
+                Point::new(size_x, baseline),
+                metrics.name_line,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            return;
+        }
+    }
+    let top = inner_y
+        + px(centred(inner_h.as_f32(), metrics.name_line.as_f32()).max(0.0));
+    let left =
+        inner_x + px(centred(inner_w.as_f32(), name.width().as_f32()).max(0.0));
+    let _ = name.paint(
+        Point::new(left, top),
+        metrics.name_line,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the paint pass threads window state; a struct would only move
@@ -392,39 +682,27 @@ fn paint_labels(
     view: View,
     colors: &Colors,
     font: &SharedString,
-    name_size: Pixels,
-    size_size: Pixels,
+    rem: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let metrics = label_metrics(rem, view.scale);
     let font = Font {
         family: font.clone(),
         ..Font::default()
     };
-    let name_line_height = name_size * 1.35;
-    let text_system = window.text_system().clone();
-    // Label geometry is proportioned to the label's own type size, which
-    // already follows `rem`: padding, thresholds and gaps then keep their
-    // relationship to the text at every interface zoom step.
-    let text_padding = name_size * 0.42;
-    let text_inset = name_size * 0.25;
-    let min_width = name_size * 3.3;
-    let size_gap = name_size * 0.67;
+    let min_width = metrics.name * 3.3;
 
     for label in labels {
         // A subdivided directory's name lives in the band it reserved; a leaf's
-        // sits at the top of its own tile. Either way the mask is the region
-        // the label owns, so no label can reach into another tile.
+        // fills its own tile. Either way the mask is the region the label owns,
+        // so no label can reach into another tile.
         let owned = label.header.unwrap_or(label.rect);
         let rect = view.project(owned);
-        if px(rect.w) < min_width || px(rect.h) < name_size {
+        if px(rect.w) < min_width || px(rect.h) < metrics.name {
             continue;
         }
         let mask = to_window(&rect, bounds);
-        let origin = Point::new(
-            mask.origin.x + text_padding,
-            mask.origin.y + text_inset,
-        );
         let color = if label.marked {
             colors.marked_label
         } else if label.dim {
@@ -438,100 +716,32 @@ fn paint_labels(
         } else {
             FontWeight::NORMAL
         };
-
-        let run = TextRun {
-            len: label.text.len(),
-            font: Font {
-                weight,
-                ..font.clone()
+        let style = LabelStyle {
+            metrics,
+            name_run: TextRun {
+                len: label.text.len(),
+                font: Font {
+                    weight,
+                    ..font.clone()
+                },
+                color,
+                ..TextRun::default()
             },
-            color,
-            ..TextRun::default()
+            size_run: TextRun {
+                len: label.size_text.len(),
+                font: font.clone(),
+                color: colors.label_dim,
+                ..TextRun::default()
+            },
         };
-        let line = text_system.shape_line(
-            SharedString::from(label.text.clone()),
-            name_size,
-            &[run],
-            None,
-        );
 
         window.with_content_mask(
             Some(ContentMask { bounds: mask }),
             |window| {
-                let _ = line.paint(
-                    origin,
-                    name_line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-
-                if label.size_text.is_empty() {
-                    return;
-                }
-                let room = mask.size.width - (origin.x - mask.origin.x) * 2.;
-                let size_run = TextRun {
-                    len: label.size_text.len(),
-                    font: font.clone(),
-                    color: colors.label_dim,
-                    ..TextRun::default()
-                };
-                let size_line = text_system.shape_line(
-                    SharedString::from(label.size_text.clone()),
-                    size_size,
-                    &[size_run],
-                    None,
-                );
-                // Mixed sizes share the name's baseline, not its box. A line
-                // paints centred in its line height, putting the baseline at
-                // `height / 2 + (ascent - descent) / 2`; equate the two.
-                let baseline = origin.y
-                    + ((line.ascent - line.descent)
-                        - (size_line.ascent - size_line.descent))
-                        * 0.5;
-                // A first-level band puts the size at the far end, where the
-                // sizes read as a column; a deeper band follows the name. A
-                // closed tile stacks it under the name when it is tall enough.
-                let stacked = label.header.is_none()
-                    && mask.size.height >= name_line_height * 2.0 + text_inset;
-                if stacked {
-                    let _ = size_line.paint(
-                        Point::new(
-                            origin.x,
-                            origin.y + name_line_height * 0.92,
-                        ),
-                        name_line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                    return;
-                }
-                let size_origin = if label.header.is_some() && label.depth == 0
-                {
-                    Point::new(
-                        mask.origin.x + mask.size.width
-                            - size_line.width()
-                            - text_padding,
-                        baseline,
-                    )
+                if label.header.is_some() {
+                    paint_header_label(label, mask, &style, window, cx);
                 } else {
-                    if room - line.width() < size_size * 3.0 {
-                        return;
-                    }
-                    Point::new(origin.x + line.width() + size_gap, baseline)
-                };
-                if size_origin.x > origin.x + line.width() + text_padding {
-                    let _ = size_line.paint(
-                        size_origin,
-                        name_line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+                    paint_tile_label(label, mask, &style, window, cx);
                 }
             },
         );
@@ -547,4 +757,41 @@ fn to_window(rect: &Rect, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
 
 fn rem_px(rems: f32, rem_size: Pixels) -> Pixels {
     px(rems * rem_size.as_f32())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_metrics_follow_the_view_zoom() {
+        let one = label_metrics(px(16.0), 1.0);
+        let two = label_metrics(px(16.0), 2.0);
+        assert!((one.name.as_f32() - 12.0).abs() < 0.001);
+        assert!((two.name.as_f32() - 24.0).abs() < 0.001);
+        let size = one.size.as_f32() * 2.0;
+        let name_line = one.name_line.as_f32() * 2.0;
+        let pad = one.pad.as_f32() * 2.0;
+        assert!((two.size.as_f32() - size).abs() < 0.001);
+        assert!((two.name_line.as_f32() - name_line).abs() < 0.001);
+        assert!((two.pad.as_f32() - pad).abs() < 0.001);
+        // Past the cap, extra zoom goes to the tile, not the type.
+        let three = label_metrics(px(16.0), 3.0);
+        let eight = label_metrics(px(16.0), 8.0);
+        assert!((eight.name.as_f32() - three.name.as_f32()).abs() < 0.001);
+        assert!((three.name.as_f32() - 36.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn text_is_centred_on_both_axes() {
+        assert!((centred(120.0, 40.0) - 40.0).abs() < 0.001);
+        assert!((centred(40.0, 120.0) + 40.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn wrapping_uses_the_room_above_the_size_line() {
+        assert_eq!(max_name_lines(100.0, 16.0, Some(15.0)), 5);
+        assert_eq!(max_name_lines(100.0, 16.0, None), 6);
+        assert_eq!(max_name_lines(20.0, 16.0, Some(15.0)), 1);
+    }
 }
